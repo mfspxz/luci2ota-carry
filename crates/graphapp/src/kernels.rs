@@ -8,7 +8,23 @@
 //!   direction-switching traversal that picks sparse-push vs dense-pull based
 //!   on active frontier volume while producing identical exact BFS distances.
 
-use crate::csr::WeightedCsr;
+use crate::csr::{DanglingMode, WeightedCsr};
+
+/// Raw pointer wrapper so persistent workers can share disjointly-written buffers.
+/// Soundness rests on the barrier protocol in [`DensePullPageRank::run_parallel_simd`]:
+/// within a phase each worker writes only its own chunk, and cross-chunk reads happen
+/// only after a barrier that follows every write to the buffer being read.
+#[derive(Clone, Copy)]
+struct SharedBuf(*mut f32);
+impl SharedBuf {
+    /// Accessor (not field access) so closures capture the `Send` wrapper, not the raw pointer.
+    fn ptr(self) -> *mut f32 {
+        self.0
+    }
+}
+// SAFETY: see type docs; access is partitioned by chunk and ordered by `Barrier`.
+unsafe impl Send for SharedBuf {}
+unsafe impl Sync for SharedBuf {}
 
 /// Pure numerical CSR state for dense-pull PageRank (no actor mailboxes, no
 /// message allocation, sequential writes only).
@@ -16,6 +32,7 @@ use crate::csr::WeightedCsr;
 pub struct DensePullPageRank {
     n: usize,
     damping: f32,
+    dangling_mode: DanglingMode,
     inv_out_deg: Vec<f32>,
     rank: Vec<f32>,
     contrib: Vec<f32>,
@@ -24,7 +41,8 @@ pub struct DensePullPageRank {
 }
 
 impl DensePullPageRank {
-    /// Allocate numerical arrays for `graph` (`16 * N` bytes total).
+    /// Allocate numerical arrays for `graph` (`16 * N` bytes total). Dangling vertices
+    /// use [`DanglingMode::Leaky`] unless changed with [`Self::with_dangling_mode`].
     pub fn new(graph: &WeightedCsr, damping: f32) -> Self {
         let n = graph.num_nodes() as usize;
         let init_rank = if n == 0 { 0.0 } else { 1.0 / n as f32 };
@@ -38,12 +56,19 @@ impl DensePullPageRank {
         DensePullPageRank {
             n,
             damping,
+            dangling_mode: DanglingMode::Leaky,
             inv_out_deg,
             rank: vec![init_rank; n],
             contrib: vec![0.0; n],
             next_rank: vec![0.0; n],
             ticks_done: 0,
         }
+    }
+
+    /// Select the dangling-vertex semantics (shared with `DzigPageRank` and the exact oracle).
+    pub fn with_dangling_mode(mut self, mode: DanglingMode) -> Self {
+        self.dangling_mode = mode;
+        self
     }
 
     pub fn ranks(&self) -> &[f32] {
@@ -59,24 +84,91 @@ impl DensePullPageRank {
     pub fn run_scalar(&mut self, graph: &WeightedCsr, ticks: u64) -> u64 {
         let e = graph.num_edges() as u64;
         for _ in 0..ticks {
-            self.step_inner(graph, 1, false);
+            self.step_inner(graph, false);
         }
         ticks * e
     }
 
-    /// Run `ticks` iterations using AVX2+FMA (where available) and `workers`
-    /// threads over disjoint destination ranges. Zero locks, zero mailboxes.
+    /// Run `ticks` iterations using AVX2 (where available) and `workers` persistent
+    /// threads over disjoint destination ranges. Threads are spawned once per call and
+    /// synchronized with two barriers per tick, so spawn cost is amortized over all ticks.
     /// Returns total edge traversals (`ticks * E`).
     pub fn run_parallel_simd(&mut self, graph: &WeightedCsr, ticks: u64, workers: usize) -> u64 {
         let e = graph.num_edges() as u64;
-        let w = workers.max(1);
-        for _ in 0..ticks {
-            self.step_inner(graph, w, true);
+        let n = self.n;
+        if workers <= 1 || n < 1024 || ticks == 0 {
+            for _ in 0..ticks {
+                self.step_inner(graph, true);
+            }
+            return ticks * e;
         }
+        let chunk = n.div_ceil(workers.min(n));
+        let w = n.div_ceil(chunk);
+        let barrier = std::sync::Barrier::new(w);
+        let partials: Vec<std::sync::atomic::AtomicU64> =
+            (0..w).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        let (base, d, mode) = ((1.0 - self.damping) / n as f32, self.damping, self.dangling_mode);
+        let in_offsets = graph.in_offsets();
+        let in_sources = graph.in_sources_all();
+        let inv = &self.inv_out_deg[..];
+        let contrib_p = SharedBuf(self.contrib.as_mut_ptr());
+        let (rank_p, next_p) = (SharedBuf(self.rank.as_mut_ptr()), SharedBuf(self.next_rank.as_mut_ptr()));
+        let (barrier, partials) = (&barrier, &partials[..]);
+
+        std::thread::scope(|scope| {
+            for idx in 0..w {
+                scope.spawn(move || {
+                    let (start, end) = (idx * chunk, ((idx + 1) * chunk).min(n));
+                    let (mut cur, mut nxt) = (rank_p, next_p);
+                    for _ in 0..ticks {
+                        // SAFETY: phase 1 touches only this worker's chunk of `contrib`
+                        // and reads only its own chunk of `cur`.
+                        let (cur_c, contrib_c) = unsafe {
+                            (
+                                std::slice::from_raw_parts(cur.ptr().add(start), end - start),
+                                std::slice::from_raw_parts_mut(contrib_p.ptr().add(start), end - start),
+                            )
+                        };
+                        mul_slice_simd(cur_c, &inv[start..end], contrib_c);
+                        if mode == DanglingMode::UniformRedistribute {
+                            let part = dangling_sum(cur_c, &inv[start..end]);
+                            partials[idx].store(part.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        }
+                        barrier.wait(); // every `contrib` chunk (and partial) is now written
+                        let uniform_term = if mode == DanglingMode::UniformRedistribute {
+                            let total: f64 = partials
+                                .iter()
+                                .map(|p| f64::from_bits(p.load(std::sync::atomic::Ordering::Relaxed)))
+                                .sum();
+                            d * (total as f32) / n as f32
+                        } else {
+                            0.0
+                        };
+                        // SAFETY: all writes to `contrib` happened-before the barrier and none
+                        // happen again until after the second barrier; `nxt` is written only in
+                        // this worker's chunk.
+                        let (contrib_all, dst) = unsafe {
+                            (
+                                std::slice::from_raw_parts(contrib_p.ptr() as *const f32, n),
+                                std::slice::from_raw_parts_mut(nxt.ptr().add(start), end - start),
+                            )
+                        };
+                        pull_range(start, in_offsets, in_sources, contrib_all, dst, base, d, true);
+                        finish_chunk(mode, d, uniform_term, dst, cur_c, &inv[start..end]);
+                        barrier.wait(); // all `nxt` chunks written; `contrib` free for reuse
+                        std::mem::swap(&mut cur, &mut nxt);
+                    }
+                });
+            }
+        });
+        if ticks % 2 == 1 {
+            std::mem::swap(&mut self.rank, &mut self.next_rank);
+        }
+        self.ticks_done += ticks;
         ticks * e
     }
 
-    fn step_inner(&mut self, graph: &WeightedCsr, workers: usize, use_simd: bool) {
+    fn step_inner(&mut self, graph: &WeightedCsr, use_simd: bool) {
         let n = self.n;
         if n == 0 {
             self.ticks_done += 1;
@@ -85,50 +177,64 @@ impl DensePullPageRank {
         let base = (1.0 - self.damping) / n as f32;
         let d = self.damping;
 
-        // Phase 1: compute contrib[u] = rank[u] * inv_out_deg[u] (contiguous SIMD).
         if use_simd {
             mul_slice_simd(&self.rank, &self.inv_out_deg, &mut self.contrib);
         } else {
             mul_slice_scalar(&self.rank, &self.inv_out_deg, &mut self.contrib);
         }
-
-        // Phase 2: dense-pull over incoming CSR slices (100% sequential writes).
-        let in_offsets = graph.in_offsets();
-        let in_sources = graph.in_sources_all();
-        let contrib = &self.contrib;
-
-        if workers <= 1 || n < 1024 {
-            pull_range(
-                0,
-                in_offsets,
-                in_sources,
-                contrib,
-                &mut self.next_rank,
-                base,
-                d,
-                use_simd,
-            );
+        let uniform_term = if self.dangling_mode == DanglingMode::UniformRedistribute {
+            d * (dangling_sum(&self.rank, &self.inv_out_deg) as f32) / n as f32
         } else {
-            let w = workers.min(n);
-            let chunk = n.div_ceil(w);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(w);
-                for (idx, dst_chunk) in self.next_rank.chunks_mut(chunk).enumerate() {
-                    let start = idx * chunk;
-                    handles.push(scope.spawn(move || {
-                        pull_range(
-                            start, in_offsets, in_sources, contrib, dst_chunk, base, d, use_simd,
-                        );
-                    }));
-                }
-                for h in handles {
-                    h.join().unwrap();
-                }
-            });
-        }
-
+            0.0
+        };
+        pull_range(
+            0,
+            graph.in_offsets(),
+            graph.in_sources_all(),
+            &self.contrib,
+            &mut self.next_rank,
+            base,
+            d,
+            use_simd,
+        );
+        finish_chunk(
+            self.dangling_mode,
+            d,
+            uniform_term,
+            &mut self.next_rank,
+            &self.rank,
+            &self.inv_out_deg,
+        );
         std::mem::swap(&mut self.rank, &mut self.next_rank);
         self.ticks_done += 1;
+    }
+}
+
+/// Total rank held by dangling vertices (`inv_out_deg == 0`), accumulated in `f64`.
+fn dangling_sum(rank: &[f32], inv: &[f32]) -> f64 {
+    rank.iter().zip(inv).filter(|(_, &i)| i == 0.0).map(|(&r, _)| r as f64).sum()
+}
+
+/// Apply dangling semantics after the pull: uniform redistribution adds the same term to
+/// every vertex; a self-loop returns a dangling vertex's damped rank to itself.
+fn finish_chunk(
+    mode: DanglingMode,
+    d: f32,
+    uniform_term: f32,
+    dst: &mut [f32],
+    cur: &[f32],
+    inv: &[f32],
+) {
+    match mode {
+        DanglingMode::Leaky => {}
+        DanglingMode::UniformRedistribute => dst.iter_mut().for_each(|x| *x += uniform_term),
+        DanglingMode::SelfLoop => {
+            for ((x, &r), &i) in dst.iter_mut().zip(cur).zip(inv) {
+                if i == 0.0 {
+                    *x += d * r;
+                }
+            }
+        }
     }
 }
 

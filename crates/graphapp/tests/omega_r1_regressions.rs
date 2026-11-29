@@ -135,3 +135,40 @@ fn truncated_active_set_residual_bounds_true_l1_error() {
         r.value.residual_mass
     );
 }
+
+use graphapp::csr::DanglingMode;
+use graphapp::{DensePullPageRank, DzigPageRank};
+
+/// ADV-04 for the dense kernel: all three dangling semantics must agree with the
+/// independent f64 DZiG full-recompute oracle, and the persistent-pool parallel path
+/// must agree with the scalar path.
+#[test]
+fn dense_pull_dangling_modes_match_oracle_and_parallel_matches_scalar() {
+    let n = 3000u32;
+    let mut edges = Vec::new();
+    let mut x = 12345u64;
+    for u in 0..n {
+        if u % 7 == 0 {
+            continue; // dangling vertex
+        }
+        for _ in 0..5 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            edges.push((u, ((x >> 33) % n as u64) as u32, 1.0f32));
+        }
+    }
+    let g = WeightedCsr::from_weighted_edges(n, &edges, vec![0; n as usize], vec![1.0; n as usize]);
+    let pairs: Vec<(u32, u32)> = edges.iter().map(|&(u, v, _)| (u, v)).collect();
+    for mode in [DanglingMode::Leaky, DanglingMode::SelfLoop, DanglingMode::UniformRedistribute] {
+        let mut scalar = DensePullPageRank::new(&g, 0.85).with_dangling_mode(mode);
+        let mut par = DensePullPageRank::new(&g, 0.85).with_dangling_mode(mode);
+        scalar.run_scalar(&g, 101); // odd tick count exercises the buffer-parity swap
+        par.run_parallel_simd(&g, 101, 3);
+        assert_eq!(par.ticks_done(), 101);
+        let sp: f64 = scalar.ranks().iter().zip(par.ranks()).map(|(a, b)| (a - b).abs() as f64).sum();
+        assert!(sp < 1e-5, "{mode:?}: parallel vs scalar L1 {sp}");
+        let mut oracle = DzigPageRank::new_with_mode(n as usize, &pairs, 0.85, mode, 1e-14, 500);
+        let _ = oracle.recompute_full(1e-14, 500);
+        let err: f64 = scalar.ranks().iter().zip(oracle.ranks()).map(|(a, b)| (*a as f64 - b).abs()).sum();
+        assert!(err < 1e-3, "{mode:?}: dense vs oracle L1 {err}");
+    }
+}
