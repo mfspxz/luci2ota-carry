@@ -1,0 +1,8 @@
+--- [3] Dense-Pull CSR PageRank (Numerical Kernel, Target >= 100M edges/s) ---
+  1k-uniform     N=1000    E=10000    build=   0.7ms | scalar= 578.0M edges/s | simd-2w= 377.1M edges/s | max_diff=2.3e-10 ram=0.2MB
+  10k-uniform    N=10000   E=100000   build=   7.7ms | scalar= 474.1M edges/s | simd-2w= 448.6M edges/s | max_diff=4.4e-11 ram=1.7MB
+  100k-uniform   N=100000  E=1000000  build=  90.1ms | scalar= 451.7M edges/s | simd-2w= 642.3M edges/s | max_diff=5.5e-12 ram=17.4MB
+  100k-skew-hub  N=100000  E=891800   build=  80.8ms | scalar= 385.7M edges/s | simd-2w= 499.0M edges/s | max_diff=2.9e-10 ram=15.7MB
+  1M-uniform     N=1000000 E=10000000 build=3187.0ms | scalar= 262.9M edges/s | simd-2w= 382.6M edges/s | max_diff=6.8e-13 ram=173.6MB
+
+--- [4] Adaptive Frontier BFS (Push vs Pull vs Direction-Switching, 100k-node skewed) ---

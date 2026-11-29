@@ -26,6 +26,11 @@ impl SharedBuf {
 unsafe impl Send for SharedBuf {}
 unsafe impl Sync for SharedBuf {}
 
+/// Measured crossover (release bench, 2 workers, spec0005 §3, round 1g): barrier cost beats the
+/// parallel gain at 10k nodes / 100k edges (0.95x) but wins at 100k / 1M edges (1.42x). Below this
+/// edge count the sequential SIMD path is used.
+pub const PARALLEL_MIN_EDGES: u64 = 500_000;
+
 /// Pure numerical CSR state for dense-pull PageRank (no actor mailboxes, no
 /// message allocation, sequential writes only).
 #[derive(Clone, Debug)]
@@ -96,7 +101,7 @@ impl DensePullPageRank {
     pub fn run_parallel_simd(&mut self, graph: &WeightedCsr, ticks: u64, workers: usize) -> u64 {
         let e = graph.num_edges() as u64;
         let n = self.n;
-        if workers <= 1 || n < 1024 || ticks == 0 {
+        if workers <= 1 || n < 1024 || e < PARALLEL_MIN_EDGES || ticks == 0 {
             for _ in 0..ticks {
                 self.step_inner(graph, true);
             }
