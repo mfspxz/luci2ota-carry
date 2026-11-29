@@ -1,0 +1,16 @@
+[package]
+name = "luci2ota-layer3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Layer 3 (WASMI-ready): Default-Deny Capability Policy, Scoped Auth Lease Broker, Ternary Verification Gate, and Red-Team Harness"
+
+[dependencies]
+luci2ota-core = { path = "../luci2ota-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -1,4 +1,4 @@
-//! `luci2ota-forge` — Hardware-aware 4-layer fleet configurator & zero-default LLM jail generator.
+//! `luci2ota-forge` — Deterministic 4-layer fleet configurator & System-Zero spine generator.
 
 pub mod model;
 pub mod recommend;
@@ -8,7 +8,7 @@ mod tests;
 
 pub use model::{
     CapabilityPack, CasBackend, DeploymentBundle, EventLogBackend, FleetSpec, ForgeError,
-    HotIndexBackend, JailPolicy, McpButton, NerBackend, NodeDeploymentSpec, NodeHardware, NodeKind,
-    VectorBackend, WasmPluginRuntime,
+    HotIndexBackend, NerBackend, NodeDeploymentSpec, NodeHardware, NodeKind, PackagingMode,
+    VectorBackend, WasmRuntime,
 };
-pub use recommend::{generate_fleet_bundle, recommend_node_profile};
+pub use recommend::{generate_fleet_bundle, preset_just_works, recommend_node_profile};

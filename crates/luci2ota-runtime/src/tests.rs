@@ -142,12 +142,12 @@ fn build_test_engine(
     registry.register(
         DeviceId::new("phone-1"),
         human_key.verifying_key(),
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
     );
     registry.register(
         DeviceId::new("agent-runner-1"),
         agent_key.verifying_key(),
-        PrincipalKind::Agent,
+        PrincipalKind::DelegatedAgent,
     );
 
     System1Engine::new(
@@ -181,7 +181,7 @@ fn adversarial_agent_cannot_spoof_human_device_or_escalate_principal() {
         "phone-1",
         1,
         None,
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &agent_key,
         payload,
         None,
@@ -199,7 +199,7 @@ fn adversarial_agent_cannot_spoof_human_device_or_escalate_principal() {
         "agent-runner-1",
         1,
         None,
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &agent_key,
         payload,
         None,
@@ -210,8 +210,8 @@ fn adversarial_agent_cannot_spoof_human_device_or_escalate_principal() {
     assert!(matches!(
         err2,
         RuntimeError::Evidence(EvidenceError::PrincipalMismatch {
-            claimed: PrincipalKind::HumanDevice,
-            attested: PrincipalKind::Agent
+            claimed: PrincipalKind::Operator,
+            attested: PrincipalKind::DelegatedAgent
         })
     ));
 
@@ -234,7 +234,7 @@ fn short_message_is_captured_forever_without_waking_frontier_llm() {
         "phone-1",
         1,
         None,
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &human_key,
         payload,
         None,
@@ -263,7 +263,7 @@ fn deterministic_watcher_routes_pdf_without_llm_and_completes_lifecycle() {
         "phone-1",
         1,
         None,
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &human_key,
         pdf_bytes,
         Some("exhibit_a.pdf"),
@@ -293,7 +293,7 @@ fn exact_entity_index_never_misses_phone_or_email_and_deduplicates_cleanly() {
         "phone-1",
         1,
         None,
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &human_key,
         msg1,
         None,
@@ -309,7 +309,7 @@ fn exact_entity_index_never_misses_phone_or_email_and_deduplicates_cleanly() {
         "phone-1",
         2,
         Some(box1.box_digest),
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &human_key,
         msg2,
         None,
@@ -384,7 +384,7 @@ fn replay_and_cas_tampering_are_hard_errors() {
         "phone-1",
         1,
         None,
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &human_key,
         payload,
         None,
@@ -416,7 +416,7 @@ fn classifier_crash_never_loses_evidence_capture() {
     registry.register(
         DeviceId::new("phone-1"),
         human_key.verifying_key(),
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
     );
     let mut engine = System1Engine::new(
         System1Config {
@@ -441,7 +441,7 @@ fn classifier_crash_never_loses_evidence_capture() {
         "phone-1",
         1,
         None,
-        PrincipalKind::HumanDevice,
+        PrincipalKind::Operator,
         &human_key,
         payload,
         None,

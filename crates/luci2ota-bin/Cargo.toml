@@ -1,0 +1,30 @@
+[package]
+name = "luci2ota-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Single-binary local Linux node: E2EE Cold CAS + SQLite WAL/FTS5 + Allowlisted MCP + REST + Forge CLI + Dual-Recall Docs"
+
+[[bin]]
+name = "luci2ota"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+chacha20poly1305.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+luci2ota-core = { path = "../luci2ota-core" }
+luci2ota-forge = { path = "../luci2ota-forge" }
+luci2ota-layer2 = { path = "../luci2ota-layer2" }
+luci2ota-layer3 = { path = "../luci2ota-layer3" }
+luci2ota-layer4 = { path = "../luci2ota-layer4" }
+luci2ota-runtime = { path = "../luci2ota-runtime" }
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

@@ -8,6 +8,7 @@ pub mod identity;
 pub mod lifecycle;
 pub mod policy;
 pub mod ports;
+pub mod ternary;
 pub mod working_set;
 
 pub use canon::{to_canonical_bytes, CanonError};
@@ -24,4 +25,5 @@ pub use ports::{
     HotIndex, LlmProvider, PortError, PriorityClassifier, StreamSink, TriageDecision,
     VectorEmbedder, WatcherAction,
 };
+pub use ternary::TernaryVerdict;
 pub use working_set::{HydrationSignals, WorkingSetCache};

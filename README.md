@@ -1,31 +1,45 @@
 # `luci2ota`
 
-100% Rust, database-agnostic, model-agnostic, evidence-first intake and hybrid deterministic/LLM I/O system.
+100% Rust, WASMI-ready, zero-trust 4-layer personal & multi-node evidence system, deployment generator, and unified Dual-Recall documentation engine.
 
-## Architecture Principle
-
-> **Capture and thinking are separate machines.**
-> You never talk directly to an LLM. Every inbound utterance, file, audio/video drop, and every outbound system or LLM reply is sealed into an immutable, BLAKE3 content-addressed, Ed25519 device-signed **Evidence Box** first. Databases, vector engines, NER models, classifiers, and LLMs are strictly swappable adapters behind Rust traits.
-
-## Workspace Layout
-
-- [`crates/luci2ota-core`](crates/luci2ota-core): Pure domain kernel (**zero** DB, HTTP, or LLM SDK dependencies).
-  - `canon`: Deterministic canonical JSON serializer (`BTreeMap`-sorted; immune to `serde_json` `preserve_order` unification).
-  - `hash`: Domain-separated BLAKE3 `ContentDigest`.
-  - `clock`: Offline-first `(DeviceId, local_seq)` `EvidenceId` and Hybrid Logical Clock (`HlcTimestamp`).
-  - `identity`: Caller-pinned `KeyRegistry` and `PrincipalKind` (`HumanDevice` vs `Agent` vs `DeterministicSystem`) — prevents agent impersonation.
-  - `evidence`: Immutable `EvidenceBox`, fast magic-byte `MediaKind` sniffer, and pinned verification.
-  - `lifecycle`: Universal "Done" finite state machine (`Unassigned -> WorkflowBuilding | InFlight -> Done | Superseded`).
-  - `policy`: Code-enforced `ChattinessDial` (`Mute..Chatty`), `OutputStyle` toggle (`Structured | Conversational`), bounded `ReadyQueue`, UTF-8-safe `safe_preview`, and `MultiplexFrame`.
-  - `working_set`: Byte-bounded Predictive Working-Set Cache ("never OOM" from a 4 GB laptop to a data center).
-  - `ports`: All 9 swappable trait boundaries (`CasStore`, `EventLog`, `HotIndex`, `EntityExtractor`, `VectorEmbedder`, `PriorityClassifier`, `DeterministicWatcher`, `LlmProvider`, `StreamSink`).
-- [`crates/luci2ota-runtime`](crates/luci2ota-runtime): System 1 orchestration engine (`System1Engine`), reference in-memory adapters, adversarial security regression suite, and `proptest!` property tests.
-- [`docs/RFC-0001-system1-intake-and-io-bus.md`](docs/RFC-0001-system1-intake-and-io-bus.md): Full System 1 engineering RFC, estate mapping, and options matrix.
-- [`docs/ADAPTER-DECISION-SHEET.md`](docs/ADAPTER-DECISION-SHEET.md): 1-page checklist to pick concrete storage, ML, and transport adapters.
-
-## Quick Verification
+## Quickstart ("Just Works" — Single Binary, Zero Cloud Required)
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo build -p luci2ota-bin --release
+./target/release/luci2ota init --data-dir ./my-vault
+./target/release/luci2ota ingest --data-dir ./my-vault "Call Detective Rivera at (317) 555-0199"
+./target/release/luci2ota search --data-dir ./my-vault Rivera
+./target/release/luci2ota verify --data-dir ./my-vault
+./target/release/luci2ota serve --data-dir ./my-vault --bind 127.0.0.1:8787
+```
+
+Generate a deterministic tri-platform deployment bundle (**Linux**, **Android APK**, **Cloudflare Workers Paid \$5/mo** + unified Human/Machine docs):
+
+```bash
+./target/release/luci2ota forge --preset tri-spine --out ./deploy-tri-spine
+```
+
+## Workspace Architecture (7 Crates — Core Layers Are Zero-Syscall / WASMI-Ready)
+
+- **`luci2ota-core` (Layer 1 Kernel):** Canonical JSON (`BTreeMap`), BLAKE3 `ContentDigest`, offline `(DeviceId, local_seq)` + `HlcTimestamp`, pinned `KeyRegistry` (`Operator` / `DelegatedAgent` / `SystemService` / `UntrustedOrigin`), `EvidenceBox`, Kleene strong `TernaryVerdict` (`Proven | Disproven | Unknown`), universal `LifecycleState`, `ChattinessDial`, bounded `ReadyQueue`, byte-bounded `WorkingSetCache`, and all 9 swappable trait ports.
+- **`luci2ota-runtime`:** System 1 intake, routing, outbound provenance sealing, adversarial security tests, and `proptest!` invariant suite.
+- **`luci2ota-layer2` (Ontology, Memory, 95/5 Workflows & Personas):**
+  - 4 Ontology modes: `Basic10` (default), `Go50` (authentic 50-term `GO_ONTOLOGY_v1_LOCK.md` board with explicit experimental public warning + `D-25`/`C-25` rings natively accepting `NVIDIA Auto-Ontology`), standalone `NvidiaAutoOntology`, and `Custom`.
+  - Provenance-grounded `ProvenanceGraph` (mandatory `EvidenceId`s + deterministic `find_contradictions()`).
+  - Deterministic 95/5 `WorkflowSpec` validator (enforces AI proposal ceiling + mandatory trailing `VerificationCheck`).
+  - Pure-data `PersonaProfile`.
+- **`luci2ota-layer3` (Default-Deny Security, Auth Broker & Verification Gate):**
+  - `DefaultDenyPolicy` (zero grants by default; fail-closed rejection of Operator keys, raw credentials, raw shell, or Cold CAS mutation for delegated agents).
+  - `CapabilityLeaseBroker` (short-lived scoped HMAC/BLAKE3 leases — never raw API keys).
+  - `MutationGate` (requires `TernaryVerdict::Proven` on every independent verification & red-team receipt).
+- **`luci2ota-layer4` (Capabilities & Unified Dual-Recall DocForge):**
+  - Unified `Capability` trait, deterministic algorithms, and `DocForge` (Law-of-Root numbered section graph compiling cleanly into separated **Human Recall** `manual.html` and **Machine Recall** `llms.txt` + `graph.json`).
+- **`luci2ota-forge`:** Deterministic hardware-aware 4-layer deployment generator (`SingleBinary` vs `SideBySideModular`) emitting Linux, Android APK, and Cloudflare System-Zero spines stamped with a reproducible BLAKE3 `bundle_digest`.
+- **`luci2ota-bin` (`luci2ota`):** Single-binary Linux node shipping XChaCha20-Poly1305 encrypted local CAS, bundled SQLite WAL + FTS5 + exact `UNIQUE` entities, allowlisted JSON-RPC 2.0 `mcp-stdio`, `axum` REST/Docs gateway, and `forge` CLI.
+
+## Verification
+
+```bash
+cargo test --workspace --offline
+cargo clippy --workspace --all-targets --offline -- -D warnings
 ```

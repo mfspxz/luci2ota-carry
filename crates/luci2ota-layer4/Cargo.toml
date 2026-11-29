@@ -1,0 +1,14 @@
+[package]
+name = "luci2ota-layer4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Layer 4 (WASMI-ready): Pluggable Capability Contract, Deterministic Algorithms, and Unified Dual-Recall DocForge (Human HTML/MD + Machine llms.txt/graph.json)"
+
+[dependencies]
+luci2ota-core = { path = "../luci2ota-core" }
+luci2ota-layer3 = { path = "../luci2ota-layer3" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

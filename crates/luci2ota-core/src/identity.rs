@@ -16,14 +16,14 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrincipalKind {
-    /// Physical human-held device key (OS keychain / hardware-backed).
-    HumanDevice,
-    /// Autonomous or tool-calling AI agent key (strictly separated from human keys).
-    Agent,
-    /// Deterministic system component (intake daemon, watcher, scheduler, ETL).
-    DeterministicSystem,
-    /// External webhook / peer / unauthenticated import (lowest trust tier).
-    ExternalUntrusted,
+    /// Physical operator-held key (OS keychain / hardware-backed).
+    Operator,
+    /// Autonomous or tool-calling delegated agent key (strictly separated from operator keys).
+    DelegatedAgent,
+    /// Deterministic system service (intake daemon, watcher, scheduler, ETL).
+    SystemService,
+    /// External webhook, peer, or unauthenticated import (lowest trust tier).
+    UntrustedOrigin,
 }
 
 /// Speaker identifier (UUID string or opaque principal handle).

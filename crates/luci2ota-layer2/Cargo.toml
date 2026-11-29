@@ -1,0 +1,16 @@
+[package]
+name = "luci2ota-layer2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Layer 2 (WASMI-ready): Ontology (Basic10 / GO-50+D25/C25 / NVIDIA Auto-Ontology / Custom), Provenance Graph, 95/5 Workflow Engine, and Data Personas"
+
+[dependencies]
+luci2ota-core = { path = "../luci2ota-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

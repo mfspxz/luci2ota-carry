@@ -1,63 +1,33 @@
-//! Adversarial security & proptest invariant suite for `luci2ota-forge`.
+//! Adversarial security, determinism, and `proptest!` suite for `luci2ota-forge`.
 
 use crate::{
-    generate_fleet_bundle, recommend_node_profile, CasBackend, FleetSpec, ForgeError,
-    HotIndexBackend, JailPolicy, NodeHardware, NodeKind, VectorBackend, WasmPluginRuntime,
+    generate_fleet_bundle, preset_just_works, recommend_node_profile, CasBackend, FleetSpec,
+    ForgeError, HotIndexBackend, NodeHardware, NodeKind, PackagingMode, VectorBackend,
 };
 use luci2ota_core::PrincipalKind;
+use luci2ota_layer2::{NvidiaAutoOntologyConfig, OntologyPreset, RingExtensionSource};
+use luci2ota_layer3::DefaultDenyPolicy;
 use proptest::prelude::*;
 
 #[test]
-fn jail_policy_defaults_to_strict_zero_permissions() {
-    let p = JailPolicy::default();
-    assert!(!p.allow_raw_shell);
-    assert!(!p.allow_raw_credentials);
-    assert!(!p.allow_human_key_access);
-    assert!(!p.allow_cas_mutation);
-    assert!(!p.allow_network_egress);
-    assert!(p.readable_partitions.is_empty());
-    assert!(p.mcp_buttons.is_empty());
-    assert_eq!(p.wasm_fuel_limit, 0);
-    assert!(p.validate().is_ok());
+fn just_works_preset_is_deterministic_and_emits_dual_recall_docs() {
+    let fleet = preset_just_works();
+    let b1 = generate_fleet_bundle(&fleet).unwrap();
+    let b2 = generate_fleet_bundle(&fleet).unwrap();
+    assert_eq!(b1.bundle_digest, b2.bundle_digest);
+    assert_eq!(b1.files, b2.files);
+    assert!(b1.files.contains_key("docs/human/manual.html"));
+    assert!(b1.files.contains_key("docs/machine/llms.txt"));
+    assert!(b1.files.contains_key("docs/machine/graph.json"));
+    assert!(b1.files.contains_key("spines/linux/local-primary/luci2ota.service"));
 }
 
 #[test]
-fn adversarial_jailbreak_attempts_fail_closed() {
-    let mut p = JailPolicy::zero_default("sneaky-llm", PrincipalKind::Agent);
-    p.allow_human_key_access = true;
-    assert!(matches!(
-        p.validate(),
-        Err(ForgeError::ForbiddenPrivilege { .. })
-    ));
-
-    let mut p2 = JailPolicy::zero_default("sneaky-llm", PrincipalKind::Agent);
-    p2.allow_raw_credentials = true;
-    assert!(matches!(
-        p2.validate(),
-        Err(ForgeError::ForbiddenPrivilege { .. })
-    ));
-
-    let mut p3 = JailPolicy::zero_default("sneaky-llm", PrincipalKind::Agent);
-    p3.allow_raw_shell = true;
-    assert!(matches!(
-        p3.validate(),
-        Err(ForgeError::ForbiddenPrivilege { .. })
-    ));
-
-    let mut p4 = JailPolicy::zero_default("even-human", PrincipalKind::HumanDevice);
-    p4.allow_cas_mutation = true;
-    assert!(matches!(
-        p4.validate(),
-        Err(ForgeError::ForbiddenPrivilege { .. })
-    ));
-}
-
-#[test]
-fn muse_untrusted_vm_plus_cloudflare_paid_generates_clean_meshed_bundle() {
+fn tri_platform_fleet_emits_linux_android_cloudflare_spines_and_go50_warning() {
     let cf = recommend_node_profile(
         &NodeHardware {
-            name: "cloud-luci-cf".into(),
-            kind: NodeKind::CloudflarePaid5,
+            name: "cf-edge".into(),
+            kind: NodeKind::CloudflareWorkersPaid,
             ram_mb: 128,
             disk_gb: 10,
             has_gpu: false,
@@ -66,10 +36,10 @@ fn muse_untrusted_vm_plus_cloudflare_paid_generates_clean_meshed_bundle() {
         },
         true,
     );
-    let muse = recommend_node_profile(
+    let mut vm = recommend_node_profile(
         &NodeHardware {
-            name: "muse-vm".into(),
-            kind: NodeKind::LowRamVm,
+            name: "agent-vm".into(),
+            kind: NodeKind::ConstrainedVm,
             ram_mb: 2048,
             disk_gb: 160,
             has_gpu: false,
@@ -78,35 +48,52 @@ fn muse_untrusted_vm_plus_cloudflare_paid_generates_clean_meshed_bundle() {
         },
         true,
     );
+    vm.ontology = OntologyPreset::Go50 {
+        d25: RingExtensionSource::NvidiaAutoOntology(NvidiaAutoOntologyConfig {
+            endpoint_url: "http://127.0.0.1:8080/mcp".into(),
+            catalog_name: "domain-ops".into(),
+            certified_only: true,
+            imported_terms: vec!["DISPATCH".into()],
+        }),
+        c25: RingExtensionSource::None,
+    };
+    let phone = recommend_node_profile(
+        &NodeHardware {
+            name: "pixel-9".into(),
+            kind: NodeKind::AndroidDevice,
+            ram_mb: 8192,
+            disk_gb: 128,
+            has_gpu: false,
+            always_online: false,
+            trusted_host: true,
+        },
+        true,
+    );
 
-    assert_eq!(muse.node_principal, PrincipalKind::Agent);
-    assert!(!muse.enable_human_chat_ws);
-    assert!(muse.enable_mcp_menu);
-    assert_eq!(muse.cas, CasBackend::WriteOnlyDropboxR2E2ee);
-    assert_eq!(muse.hot_index, HotIndexBackend::RedbPlusTantivy);
-    assert_eq!(muse.vectors, VectorBackend::OffloadToCloudLuciVectorize);
-    assert_eq!(muse.wasm_runtime, WasmPluginRuntime::WasmiFuelMetered);
+    assert_eq!(vm.node_principal, PrincipalKind::DelegatedAgent);
+    assert_eq!(vm.cas, CasBackend::WriteOnlyDropboxR2E2ee);
+    assert_eq!(vm.hot_index, HotIndexBackend::RedbPlusTantivy);
+    assert_eq!(vm.vectors, VectorBackend::OffloadToCloudVectorize);
+    assert_eq!(phone.packaging, PackagingMode::SingleBinary);
 
     let bundle = generate_fleet_bundle(&FleetSpec {
-        fleet_name: "zack-personal".into(),
-        nodes: vec![cf, muse],
+        fleet_name: "tri-spine".into(),
+        nodes: vec![cf, vm, phone],
     })
     .unwrap();
 
-    assert!(bundle.wrangler_jsonc.is_some());
-    assert_eq!(bundle.cargo_build_commands.len(), 2);
-    assert_eq!(
-        bundle.mesh_sync_peers,
-        vec![("muse-vm".to_string(), "cloud-luci-cf".to_string())]
-    );
+    assert!(bundle.files.contains_key("spines/cloudflare/wrangler.jsonc"));
+    assert!(bundle.files.contains_key("spines/linux/agent-vm/build.sh"));
+    assert!(bundle.files.contains_key("spines/android/pixel-9/AndroidManifest.xml"));
+    assert!(bundle.files["docs/MANUAL.md"].contains("EXPERIMENTAL PERSONAL ONTOLOGY"));
 }
 
 #[test]
-fn untrusted_host_cannot_be_forced_into_human_device_role() {
-    let mut muse = recommend_node_profile(
+fn untrusted_host_cannot_receive_operator_key_or_bypass_default_deny() {
+    let mut vm = recommend_node_profile(
         &NodeHardware {
-            name: "muse-vm".into(),
-            kind: NodeKind::LowRamVm,
+            name: "untrusted-vm".into(),
+            kind: NodeKind::ConstrainedVm,
             ram_mb: 2048,
             disk_gb: 160,
             has_gpu: false,
@@ -115,22 +102,33 @@ fn untrusted_host_cannot_be_forced_into_human_device_role() {
         },
         false,
     );
-    muse.node_principal = PrincipalKind::HumanDevice;
+    vm.node_principal = PrincipalKind::Operator;
+    assert!(matches!(
+        generate_fleet_bundle(&FleetSpec {
+            fleet_name: "bad".into(),
+            nodes: vec![vm],
+        }),
+        Err(ForgeError::UntrustedHostOperatorKey { .. })
+    ));
 
-    let err = generate_fleet_bundle(&FleetSpec {
-        fleet_name: "bad-fleet".into(),
-        nodes: vec![muse],
-    })
-    .unwrap_err();
-    assert!(matches!(err, ForgeError::UntrustedHostHumanKey { .. }));
+    let bad_policy = DefaultDenyPolicy {
+        allow_raw_credentials: true,
+        ..Default::default()
+    };
+    let mut ok_node = preset_just_works().nodes.remove(0);
+    ok_node.policies.push(bad_policy);
+    assert!(matches!(
+        generate_fleet_bundle(&FleetSpec {
+            fleet_name: "bad-policy".into(),
+            nodes: vec![ok_node],
+        }),
+        Err(ForgeError::Policy(_))
+    ));
 }
 
 proptest! {
-    /// Property: Across ANY arbitrary native hardware spec (512 MiB..128 GiB RAM,
-    /// 8..4000 GiB disk, trusted/untrusted, cloud peer on/off), the recommender ALWAYS
-    /// generates a valid, OOM-safe, fail-closed fleet bundle!
     #[test]
-    fn prop_recommender_always_produces_valid_oom_safe_spec(
+    fn prop_recommender_always_oom_safe_and_deterministic(
         ram_mb in 512u32..131_072,
         disk_gb in 8u32..4000,
         has_gpu in any::<bool>(),
@@ -138,11 +136,11 @@ proptest! {
         cloud_peer in any::<bool>(),
     ) {
         let kind = if !trusted_host && ram_mb <= 4096 {
-            NodeKind::LowRamVm
+            NodeKind::ConstrainedVm
         } else if has_gpu {
-            NodeKind::DesktopGpu
+            NodeKind::LinuxWorkstationGpu
         } else {
-            NodeKind::Laptop
+            NodeKind::LinuxLaptop
         };
         let node = recommend_node_profile(&NodeHardware {
             name: "node-prop".into(),
@@ -156,10 +154,9 @@ proptest! {
 
         prop_assert!(node.working_set_mb <= ram_mb);
         prop_assert!(node.estimated_ram_mb <= ram_mb);
-        let res = generate_fleet_bundle(&FleetSpec {
-            fleet_name: "prop-fleet".into(),
-            nodes: vec![node],
-        });
-        prop_assert!(res.is_ok());
+        let fleet = FleetSpec { fleet_name: "prop".into(), nodes: vec![node] };
+        let b1 = generate_fleet_bundle(&fleet).unwrap();
+        let b2 = generate_fleet_bundle(&fleet).unwrap();
+        prop_assert_eq!(b1.bundle_digest, b2.bundle_digest);
     }
 }

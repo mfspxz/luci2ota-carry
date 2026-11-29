@@ -107,7 +107,7 @@ where
         registry.register(
             config.system_device_id.clone(),
             config.system_signing_key.verifying_key(),
-            PrincipalKind::DeterministicSystem,
+            PrincipalKind::SystemService,
         );
         Self {
             cas,
@@ -459,7 +459,7 @@ where
                 source_ip: "local".into(),
                 channel: "multiplex-stream".into(),
             },
-            claimed_principal: PrincipalKind::DeterministicSystem,
+            claimed_principal: PrincipalKind::SystemService,
             payload_digest,
             payload_bytes: payload_bytes.len() as u64,
             prev_box_digest: prev_digest,
