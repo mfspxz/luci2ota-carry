@@ -1,0 +1,4 @@
+/target/
+*.log
+receipts/live-*.jsonl
+receipts/live-*.json

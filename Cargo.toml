@@ -8,6 +8,9 @@ members = [
     "crates/luci2ota-layer4",
     "crates/luci2ota-forge",
     "crates/luci2ota-bin",
+    "crates/graphapp",
+    "crates/lowland",
+    "crates/babel",
 ]
 
 [workspace.package]
