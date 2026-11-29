@@ -1,0 +1,4 @@
+--- [4] VeilSolver Induced Contraction vs Exact Full PPR (10k-node Graphs, ADV-10 Honest Comparison) ---
+  BarabasiAlbert(10k,hub0)  Veil= 3542.0us (active=385 edges=275559) vs FullPPR= 8193.5us | true_L1=0.5731 <= bound=0.5731 cert=false detour_hops=1
+  BarabasiAlbert(10k,leaf)  Veil= 2728.2us (active=358 edges=215437) vs FullPPR= 8936.2us | true_L1=0.4075 <= bound=0.4075 cert=false detour_hops=3
+  WattsStrogatz(10k)        Veil=   56.1us (active=27 edges=12575) vs FullPPR=15423.8us | true_L1=0.0747 <= bound=0.0747 cert=true detour_hops=7

@@ -23,6 +23,12 @@ pub enum DanglingMode {
     UniformRedistribute,
 }
 
+impl DanglingMode {
+    /// Alias matching `classes::PageRank`'s textbook redistribution name.
+    #[allow(non_upper_case_globals)]
+    pub const Redistribute: Self = Self::UniformRedistribute;
+}
+
 /// Compact weighted directed graph in dual CSR (forward + reverse).
 ///
 /// Outgoing neighbors per vertex are pre-sorted descending by `weight.total_cmp()`,

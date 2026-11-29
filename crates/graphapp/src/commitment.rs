@@ -379,6 +379,10 @@ impl BlockCommitment {
     }
 
     /// Final domain-separated v2 commitment root committing to `(n_items, block_size, tree[1])`.
+    pub fn num_items(&self) -> usize {
+        self.n_items
+    }
+
     pub fn root(&self) -> [u8; 32] {
         let mut buf = [0u8; 56];
         buf[0..8].copy_from_slice(b"gapp-v2r");

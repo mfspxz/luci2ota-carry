@@ -300,3 +300,76 @@ fn veil_adv10_cold_solve_is_sublinear_and_certifies_bound() {
     let exact_ba = exact_ppr_power_iter(&ba, &[0], 0.20, 1e-13, 500);
     assert!(l1(&hub.approx_ppr, &exact_ba) <= hub.cert.guaranteed_l1_bound + 1e-9);
 }
+
+use graphapp::{
+    AdaptiveGraphRuntime, Engine, GlobalSolverUsed, LocalSolverUsed, ParallelBackend,
+    ResourcePolicy, RuntimeError, SequentialBackend,
+};
+use graphapp::classes::{PageRank, PrState};
+use graphapp::ActorClass;
+
+/// Operational integration inside graphapp: AdaptiveGraphRuntime enforces resource bounds,
+/// selects DZiG vs DensePull by calibrated churn threshold, invalidates stale focal handles
+/// on topology mutation, and enforces OpenNARS anti-double-counting; Engine maintains an
+/// exact incremental BLAKE3 Merkle state root identical across sequential and parallel backends.
+#[test]
+fn adaptive_runtime_and_engine_merkle_integration() {
+    let g = WeightedCsr::synth_watts_strogatz(2_000, 6, 0.03, 42);
+    let mut edges = Vec::new();
+    for u in 0..g.num_nodes() {
+        for &v in g.out_targets(u) {
+            edges.push((u, v));
+        }
+    }
+    let too_small = ResourcePolicy { max_nodes: 100, ..ResourcePolicy::default() };
+    assert!(matches!(
+        AdaptiveGraphRuntime::new(2_000, &edges, 0.85, too_small),
+        Err(RuntimeError::NodeBudgetExceeded { .. })
+    ));
+
+    let mut rt = AdaptiveGraphRuntime::new(2_000, &edges, 0.85, ResourcePolicy::default()).unwrap();
+    assert!(rt.capabilities().algorithms.len() >= 7);
+
+    // Cold local query -> VeilSolver (certified + localized), then warm hit on repeat.
+    let q1 = rt.query_local_ppr(&[50], 0.20, 0.08, 50_000, true).unwrap();
+    assert_eq!(q1.solver, LocalSolverUsed::VeilBoundarySummary);
+    assert!(!q1.warm_hit);
+    let h = rt.active_handle().unwrap();
+    let q2 = rt.query_local_ppr(&[50], 0.20, 0.08, 50_000, false).unwrap();
+    assert_eq!(q2.solver, LocalSolverUsed::AclLocalPush);
+    assert!(q2.warm_hit);
+
+    // Distinct observations revise cleanly; revising an observation with itself fails closed!
+    assert!(rt.revise_evidence(0, 1).is_ok());
+    assert!(matches!(rt.revise_evidence(0, 0), Err(RuntimeError::EvidenceConflict(_))));
+
+    // 1-edge mutation (<= 0.1% of 12,000 edges) selects ChangeAwareDelta AND invalidates handle `h`!
+    let r_inc = rt.apply_mutations_and_rank(&[EdgeMutation::Insert(1, 500)], 0.85, 1e-7, 80, 5).unwrap();
+    assert_eq!(r_inc.solver, GlobalSolverUsed::ChangeAwareDelta);
+    assert!((r_inc.mass_sum - 1.0).abs() < 1e-2);
+    assert_eq!(rt.switch_context(h), Err(RuntimeError::StaleHandle));
+
+    // Tight tolerance (1e-11 < 1e-8) selects DensePullCsr!
+    let r_dense = rt.apply_mutations_and_rank(&[], 0.85, 1e-11, 60, 5).unwrap();
+    assert_eq!(r_dense.solver, GlobalSolverUsed::DensePullCsr);
+
+    // State commitment crossover (<1% dirty -> incremental Merkle; >=1% -> full linear).
+    let mut words: Vec<u64> = (0..1000).collect();
+    words[7] = 9999;
+    let (_, mode_inc) = rt.commit_state_words(&words, &[7]).unwrap();
+    assert_eq!(mode_inc, "blake3_incremental_merkle");
+    let dirty_many: Vec<usize> = (0..20).collect();
+    let (_, mode_full) = rt.commit_state_words(&words, &dirty_many).unwrap();
+    assert_eq!(mode_full, "blake3_full_linear");
+
+    // Engine incremental BLAKE3 Merkle root matches build_full and is identical across backends.
+    let pr = PageRank::from_edges(3, &[(0, 1), (1, 2), (2, 0), (0, 2)], 0.85);
+    let mut e_seq: Engine<_, _, 64> = Engine::new(pr.clone(), SequentialBackend, 3, |_| PrState::default());
+    let mut e_par: Engine<_, _, 64> = Engine::new(pr.clone(), ParallelBackend::new(2), 3, |_| PrState::default());
+    e_seq.run(5);
+    e_par.run(5);
+    assert_eq!(e_seq.state_merkle_root(), e_par.state_merkle_root());
+    let folds: Vec<u64> = e_seq.states().iter().map(|s| e_seq.class().state_fold(s)).collect();
+    let full = BlockCommitment::build_full(&folds, 64, HashAlg::Blake3);
+    assert_eq!(e_seq.state_merkle_root(), full.root());
+}

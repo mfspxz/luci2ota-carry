@@ -5,6 +5,7 @@
 //! change ordering, delivery, or journal semantics.
 
 use crate::backend::{Backend, DeliverWork, DeliveryScratch, PhaseWork};
+use crate::commitment::{BlockCommitment, HashAlg};
 use crate::hlc::Hlc;
 use crate::journal::JournalRecord;
 use crate::util::mix;
@@ -226,6 +227,9 @@ pub struct Engine<A: ActorClass, B: Backend, const C: usize> {
     /// [`Engine::inject`] — injection is a host privilege and is
     /// counted so domain oracles can account for it explicitly.
     injected_total: u64,
+    state_folds: Vec<u64>,
+    dirty_actors: Vec<usize>,
+    merkle_commitment: BlockCommitment,
 }
 
 impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
@@ -254,6 +258,9 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
             dropped_total: 0,
             drop_returns: (0..n).map(|_| Vec::new()).collect(),
             injected_total: 0,
+            state_folds: vec![0; n as usize],
+            dirty_actors: Vec::new(),
+            merkle_commitment: BlockCommitment::build_full(&[], 64, HashAlg::Blake3),
         };
         let env = Env::new(0);
         for id in 0..n {
@@ -269,9 +276,12 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
         // red-team P3) and the chain has a well-defined first record
         // for the tick-sequence invariant.
         let mut fold = 0x243F_6A88_85A3_08D3u64;
-        for st in &eng.states {
-            fold = mix(fold, eng.class.state_fold(st));
+        for (i, st) in eng.states.iter().enumerate() {
+            let sf = eng.class.state_fold(st);
+            eng.state_folds[i] = sf;
+            fold = mix(fold, sf);
         }
+        eng.merkle_commitment = BlockCommitment::build_full(&eng.state_folds, 64, HashAlg::Blake3);
         let state_digest = JournalRecord::compute_state_digest(&[0u8; 32], fold, 0);
         let mut rec = JournalRecord {
             tick: 0,
@@ -369,9 +379,16 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
 
         // Journal append (leader, single-threaded, after the barrier).
         let mut fold = 0x243F_6A88_85A3_08D3u64;
-        for st in &self.states {
-            fold = mix(fold, self.class.state_fold(st));
+        self.dirty_actors.clear();
+        for (i, st) in self.states.iter().enumerate() {
+            let sf = self.class.state_fold(st);
+            if sf != self.state_folds[i] {
+                self.state_folds[i] = sf;
+                self.dirty_actors.push(i);
+            }
+            fold = mix(fold, sf);
         }
+        let _ = self.merkle_commitment.update_dirty_indices(&self.state_folds, &self.dirty_actors);
         let hlc_logical = self.hlcs.iter().map(|h| h.logical).max().unwrap_or(0);
         let (prev_digest, prev_state) = match self.journal.last() {
             Some(r) => (r.digest, r.state_digest),
@@ -424,6 +441,10 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
     }
     pub fn journal(&self) -> &[JournalRecord] {
         &self.journal
+    }
+    /// Incremental BLAKE3 Merkle commitment over per-actor `state_fold` words.
+    pub fn state_merkle_root(&self) -> [u8; 32] {
+        self.merkle_commitment.root()
     }
     /// Total messages processed across all ticks (the §4.2 oracle).
     pub fn processed_total(&self) -> u64 {

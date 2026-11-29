@@ -34,16 +34,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ///   emits `rank / N` to all N actors and total mass is conserved
 ///   at 1. Cost: O(N) messages per dangling vertex per tick instead
 ///   of O(0) — the price of the textbook semantics on this substrate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DanglingMode {
-    Leaky,
-    Redistribute,
-}
+pub use crate::csr::DanglingMode;
 
 /// PageRank handler: holds the graph in CSR (offsets + targets) and
 /// the global parameters `d` and `N`. Topology is handler data, not
 /// actor state — the same split the paper uses (state is the 12 B
 /// `<rank, pending, deg_out>` triple and nothing else).
+#[derive(Clone, Debug)]
 pub struct PageRank {
     offsets: Vec<u32>,
     targets: Vec<u32>,
@@ -108,10 +105,16 @@ impl PageRank {
             for &t in self.out_neighbours(id) {
                 out.emit(t, c);
             }
-        } else if self.dangling == DanglingMode::Redistribute {
-            let c = rank / self.n as f32;
-            for t in 0..self.n {
-                out.emit(t, c);
+        } else {
+            match self.dangling {
+                DanglingMode::Leaky => {}
+                DanglingMode::SelfLoop => out.emit(id, rank),
+                DanglingMode::UniformRedistribute => {
+                    let c = rank / self.n as f32;
+                    for t in 0..self.n {
+                        out.emit(t, c);
+                    }
+                }
             }
         }
     }

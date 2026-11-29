@@ -51,6 +51,7 @@ pub mod hlc;
 pub mod journal;
 pub mod kernels;
 pub mod merge;
+pub mod runtime;
 pub mod selfcorrect;
 pub mod sha256;
 pub mod util;
@@ -95,4 +96,8 @@ pub use veil::{VeilReport, VeilSolver};
 pub use hlc::Hlc;
 pub use journal::{
     verify_against_anchor, verify_chain, AnchorError, JournalAnchor, JournalRecord,
+};
+pub use runtime::{
+    AdaptiveGraphRuntime, GlobalRankReport, GlobalSolverUsed, LocalQueryReport, LocalSolverUsed,
+    ResourcePolicy, RuntimeCapabilities, RuntimeError,
 };

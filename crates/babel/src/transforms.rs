@@ -510,7 +510,7 @@ pub fn transform_by_name(name: &str) -> Option<&'static TransformDef> {
 mod tests {
     use super::*;
     use crate::graph;
-    use crate::subjects::{all_subjects, Subject};
+    use crate::subjects::all_subjects;
 
     /// Every reversible transform must round-trip exactly for every
     /// deterministic subject, on every fixture graph, across seeds.
