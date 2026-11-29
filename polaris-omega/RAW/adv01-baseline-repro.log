@@ -1,0 +1,22 @@
+   Compiling graphapp v0.1.0 (/tmp/omega-base/crates/graphapp)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.55s
+     Running tests/omega_r1_regressions.rs (target/debug/build/graphapp/0cdc0444c14d1a63/out/omega_r1_regressions-0cdc0444c14d1a63)
+
+running 1 test
+test dzig_adv01_delete_to_zero_then_insert_matches_full_oracle ... FAILED
+
+failures:
+
+---- dzig_adv01_delete_to_zero_then_insert_matches_full_oracle stdout ----
+
+thread 'dzig_adv01_delete_to_zero_then_insert_matches_full_oracle' (703490) panicked at crates/graphapp/tests/omega_r1_regressions.rs:179:5:
+ADV-01 stale-mass corruption reproduced: L1=1.2041666666666662
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    dzig_adv01_delete_to_zero_then_insert_matches_full_oracle
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p graphapp --test omega_r1_regressions`

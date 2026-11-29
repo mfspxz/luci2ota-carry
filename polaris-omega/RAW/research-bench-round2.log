@@ -1,0 +1,27 @@
+=== GraphApp Research & Mathematical Verification Benchmark (>=100 trials) ===
+
+--- [1] ACL Local Push PPR: True L1 Error vs Analytical ||r||_1/alpha Bound (100 seeds) ---
+  KarateClub(34)      us(p50= 37.2 p95= 59.9 p99= 73.9) edges=  2416 | true_L1(mean=0.0073 p50=0.0073 p99=0.0075) <= cert_bound(mean=0.0073) violations=0
+  BarabasiAlbert(1k)  us(p50=269.6 p95=355.0 p99=529.4) edges= 16295 | true_L1(mean=0.3944 p50=0.3942 p99=0.4060) <= cert_bound(mean=0.3944) violations=0
+  WattsStrogatz(1k)   us(p50=148.5 p95=230.8 p99=261.2) edges=  8556 | true_L1(mean=0.1926 p50=0.1929 p99=0.2447) <= cert_bound(mean=0.1926) violations=0
+  SBM(1k)             us(p50= 82.1 p95=117.1 p99=140.2) edges=  5054 | true_L1(mean=0.2238 p50=0.2229 p99=0.2645) <= cert_bound(mean=0.2238) violations=0
+
+--- [2] DZiG Change-Aware Delta Propagation vs Full Recompute (10k-node Barabasi-Albert) ---
+  batch=1    | Full:  6.63ms (2999130 edges) | DZiG(1e-10):  1.96ms (45897   edges, 65.3x fewer, L1=3.90e-6) | DZiG(1e-7):  0.02ms (60      edges, 49985.5x fewer, withheld=48, L1=2.38e-5)
+  batch=10   | Full:  6.25ms (2999400 edges) | DZiG(1e-10):  6.13ms (333710  edges, 9.0x fewer, L1=2.51e-5) | DZiG(1e-7):  0.04ms (586     edges, 5118.4x fewer, withheld=486, L1=1.64e-4)
+  batch=100  | Full:  7.54ms (3002100 edges) | DZiG(1e-10): 19.33ms (1796461 edges, 1.7x fewer, L1=2.79e-5) | DZiG(1e-7):  0.41ms (6763    edges, 443.9x fewer, withheld=4321, L1=8.57e-4)
+  batch=1000 | Full:  7.57ms (2928130 edges) | DZiG(1e-10): 30.57ms (3302453 edges, 0.9x fewer, L1=3.14e-5) | DZiG(1e-7):  2.06ms (58890   edges, 49.7x fewer, withheld=17383, L1=6.26e-3)
+
+--- [3] VeilGraph Computationally Active Boundary Summaries (2k-node SBM, 2-seed query) ---
+  single-region(50)    0.88ms | active_nodes=226  expansions=7 active_edges=272057  | true_L1=0.1497 <= cert_bound=0.1497 certified=true
+  multi-region(50+50)  0.87ms | active_nodes=225  expansions=5 active_edges=236464  | true_L1=0.1498 <= cert_bound=0.1498 certified=true
+
+--- [4] Turtle Ant Pheromone Network Repair (100 trials: RankEdge vs Weighted vs Unweighted) ---
+  Graph=KarateClub(34) backbone_hops=2 broken=(0, 8) exact_detour_hops=2
+    RankEdge(MLE)   success=100%  stretch=1.15x  entropy=1.515 bits  active_edges=36.2  time(p50=3953us p99=7346us)
+    Weighted(MLE)   success=100%  stretch=1.00x  entropy=2.798 bits  active_edges=75.0  time(p50=1853us p99=2140us)
+    Unweighted      success=100%  stretch=1.00x  entropy=3.387 bits  active_edges=77.0  time(p50=1191us p99=1551us)
+  Graph=WattsStrogatz(100) backbone_hops=2 broken=(0, 1) exact_detour_hops=3
+    RankEdge(MLE)   success=100%  stretch=1.00x  entropy=1.414 bits  active_edges=163.6  time(p50=2967us p99=3371us)
+    Weighted(MLE)   success=100%  stretch=1.00x  entropy=1.887 bits  active_edges=271.7  time(p50=2049us p99=2352us)
+    Unweighted      success=100%  stretch=1.00x  entropy=2.425 bits  active_edges=299.0  time(p50=1167us p99=1400us)

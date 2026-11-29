@@ -1,0 +1,97 @@
+   Compiling graphapp v0.1.0 (/tmp/omega-base/crates/graphapp)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.10s
+     Running tests/omega_r1_regressions.rs (target/debug/build/graphapp/0cdc0444c14d1a63/out/omega_r1_regressions-0cdc0444c14d1a63)
+
+running 13 tests
+test adaptive_encoder_rejects_cross_seed_cosine - should panic ... FAILED
+test block_commitment_rejects_out_of_bounds_dirty_index - should panic ... FAILED
+test active_set_pcg_matches_oracle_on_weighted_graph_with_isolated_seed ... FAILED
+test dzig_adv01_delete_to_zero_then_insert_matches_full_oracle ... ok
+test dzig_interrupted_frontier_preserved_across_batches ... FAILED
+test dzig_adv02_bsp_order_invariance ... FAILED
+test eviction_of_overlapping_lane_keeps_survivor_switchable ... FAILED
+test evidence_adv09_rejects_empty_stamp_and_nan_priority ... FAILED
+test stale_lane_handle_is_rejected_after_eviction ... FAILED
+test sweep_conductance_on_directed_graph_matches_bruteforce ... FAILED
+test tsp_rejects_nan_coordinates_explicitly - should panic ... FAILED
+test truncated_active_set_residual_bounds_true_l1_error ... ok
+test veil_adv10_cold_solve_is_sublinear_and_certifies_bound ... ok
+
+failures:
+
+---- adaptive_encoder_rejects_cross_seed_cosine stdout ----
+note: test did not panic as expected at crates/graphapp/tests/omega_r1_regressions.rs:158:4
+---- block_commitment_rejects_out_of_bounds_dirty_index stdout ----
+note: test did not panic as expected at crates/graphapp/tests/omega_r1_regressions.rs:149:4
+---- active_set_pcg_matches_oracle_on_weighted_graph_with_isolated_seed stdout ----
+
+thread 'active_set_pcg_matches_oracle_on_weighted_graph_with_isolated_seed' (701057) panicked at crates/graphapp/tests/omega_r1_regressions.rs:34:9:
+seeds [0]: L1 vs oracle = 0.7825832492431886
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- dzig_interrupted_frontier_preserved_across_batches stdout ----
+
+thread 'dzig_interrupted_frontier_preserved_across_batches' (701062) panicked at crates/graphapp/tests/omega_r1_regressions.rs:224:5:
+interrupted frontier lost
+
+---- dzig_adv02_bsp_order_invariance stdout ----
+
+thread 'dzig_adv02_bsp_order_invariance' (701061) panicked at crates/graphapp/tests/omega_r1_regressions.rs:204:5:
+assertion `left == right` failed: ADV-02 BSP order dependence
+  left: [0.01765690328817409, 0.029395762338447144, 0.025316372424575104, 0.040636803782536667, 0.019618476764291896, 0.031148824248049437, 0.02184418484417883, 0.015121797461483674, 0.013413051642544166, 0.0037500000000000007, 0.04234999595338906, 0.01823391576505358, 0.01480831185895776, 0.015490947590203783, 0.015446312121375625, 0.014870870234198204, 0.013805022914024044, 0.025547405247806923, 0.04038064783326564, 0.031779058982477834, 0.022697138808368267, 0.006910059925453906, 0.025088533657291013, 0.04285428106868107, 0.02339450139507432, 0.009178823615158972, 0.022877837933716054, 0.03745101151342376, 0.03629535789541775, 0.026477019490733687, 0.025717736157977282, 0.03116513431237619, 0.03321219273821886, 0.052699332711710505, 0.036289693579022224, 0.0364900923133404, 0.023399672485615062, 0.0037500000000000007, 0.019755448039413953, 0.03368146739642314]
+ right: [0.017656903288762855, 0.029395762339787072, 0.02531637242353457, 0.040636803782887115, 0.01961847676376446, 0.03114882424635762, 0.02184418484445715, 0.015121797461394939, 0.013413051642948284, 0.0037500000000000007, 0.0423499959545939, 0.01823391576437941, 0.014808311859081994, 0.015490947590382068, 0.015446312122062572, 0.014870870233936975, 0.013805022913291509, 0.02554740524920512, 0.040380647834734, 0.03177905898310147, 0.022697138807575935, 0.006910059925091755, 0.02508853365669689, 0.04285428106714617, 0.02339450139640254, 0.009178823615930712, 0.022877837934126025, 0.037451011514935725, 0.03629535789546299, 0.02647701949249805, 0.025717736160822652, 0.031165134311995513, 0.03321219273884168, 0.05269933271358079, 0.036289693579958385, 0.03649009231477653, 0.02339967248780549, 0.0037500000000000007, 0.01975544803926915, 0.03368146739612414]
+
+---- eviction_of_overlapping_lane_keeps_survivor_switchable stdout ----
+
+thread 'eviction_of_overlapping_lane_keeps_survivor_switchable' (701063) panicked at crates/graphapp/tests/omega_r1_regressions.rs:98:13:
+vertex 0 of lane 1 orphaned
+
+---- evidence_adv09_rejects_empty_stamp_and_nan_priority stdout ----
+
+thread 'evidence_adv09_rejects_empty_stamp_and_nan_priority' (701064) panicked at crates/graphapp/tests/omega_r1_regressions.rs:235:5:
+empty stamp inflated confidence
+
+---- stale_lane_handle_is_rejected_after_eviction stdout ----
+
+thread 'stale_lane_handle_is_rejected_after_eviction' (701065) panicked at crates/graphapp/tests/omega_r1_regressions.rs:113:9:
+assertion `left == right` failed: stale handle aliased a new lane
+  left: Some(3)
+ right: None
+
+---- sweep_conductance_on_directed_graph_matches_bruteforce stdout ----
+
+thread 'sweep_conductance_on_directed_graph_matches_bruteforce' (701066) panicked at crates/graphapp/tests/omega_r1_regressions.rs:58:5:
+directed conductance 0 != brute force 0.318487520597063
+
+---- tsp_rejects_nan_coordinates_explicitly stdout ----
+
+thread 'tsp_rejects_nan_coordinates_explicitly' (701068) panicked at crates/graphapp/src/anytime.rs:162:20:
+index out of bounds: the len is 3 but the index is 18446744073709551615
+note: panic did not contain expected string
+      panic message: "index out of bounds: the len is 3 but the index is 18446744073709551615"
+ expected substring: "finite coordinates"
+
+failures:
+    active_set_pcg_matches_oracle_on_weighted_graph_with_isolated_seed
+    adaptive_encoder_rejects_cross_seed_cosine
+    block_commitment_rejects_out_of_bounds_dirty_index
+    dzig_adv02_bsp_order_invariance
+    dzig_interrupted_frontier_preserved_across_batches
+    eviction_of_overlapping_lane_keeps_survivor_switchable
+    evidence_adv09_rejects_empty_stamp_and_nan_priority
+    stale_lane_handle_is_rejected_after_eviction
+    sweep_conductance_on_directed_graph_matches_bruteforce
+    tsp_rejects_nan_coordinates_explicitly
+
+test result: FAILED. 3 passed; 10 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+error: test failed, to rerun pass `-p graphapp --test omega_r1_regressions`
+   Compiling graphapp v0.1.0 (/tmp/omega-base/crates/graphapp)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.73s
+     Running tests/omega_r1_regressions.rs (target/debug/build/graphapp/0cdc0444c14d1a63/out/omega_r1_regressions-0cdc0444c14d1a63)
+
+running 1 test
+test dzig_adv01_delete_to_zero_then_insert_matches_full_oracle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+

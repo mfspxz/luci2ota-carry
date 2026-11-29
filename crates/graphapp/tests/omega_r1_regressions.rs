@@ -172,3 +172,131 @@ fn dense_pull_dangling_modes_match_oracle_and_parallel_matches_scalar() {
         assert!(err < 1e-3, "{mode:?}: dense vs oracle L1 {err}");
     }
 }
+
+use graphapp::commitment::{AdaptiveEncoder, BlockCommitment, HashAlg};
+use graphapp::dzig::EdgeMutation;
+use graphapp::evidence::{AttentionBag, AttentionItem, EvidenceRecord, Stamp, TruthValue};
+use graphapp::veil::VeilSolver;
+
+/// COMMIT-DIRTY-OOB: out-of-bounds dirty index previously got silently ignored (`b >= n_blocks`),
+/// letting callers believe an invalid index was committed.
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn block_commitment_rejects_out_of_bounds_dirty_index() {
+    let states = vec![10u64, 20, 30, 40];
+    let mut cm = BlockCommitment::build_full(&states, 2, HashAlg::Blake3);
+    let _ = cm.update_dirty_indices(&states, &[99]);
+}
+
+/// AdaptiveEncoder: comparing vectors produced under incompatible basis seeds must fail closed.
+#[test]
+#[should_panic(expected = "basis seed mismatch")]
+fn adaptive_encoder_rejects_cross_seed_cosine() {
+    let enc_a = AdaptiveEncoder { min_dim: 32, max_dim: 64, registry_size: 16, seed: 1 };
+    let enc_b = AdaptiveEncoder { min_dim: 32, max_dim: 64, registry_size: 16, seed: 2 };
+    let va = enc_a.encode_fixed(&[(1, 1.0)], 32);
+    let vb = enc_b.encode_fixed(&[(1, 1.0)], 32);
+    let _ = AdaptiveEncoder::cosine(&va, &vb);
+}
+
+/// ADV-01: deleting a vertex's sole outgoing edge while its rank change is below `delta_eps`,
+/// followed by inserting a new outgoing edge, previously emitted stale `last_emitted` mass
+/// (L1 = 1.204 corruption on baseline 59d2dcb).
+#[test]
+fn dzig_adv01_delete_to_zero_then_insert_matches_full_oracle() {
+    let edges = vec![(0u32, 1u32), (1, 2), (2, 3), (3, 0)];
+    let mut dz = DzigPageRank::new(4, &edges, 0.85, 1e-13, 500);
+    let _ = dz.apply_batch(&[EdgeMutation::Delete(0, 1)], 0.30, 200);
+    let _ = dz.apply_batch(&[EdgeMutation::Insert(0, 2)], 0.0, 500);
+
+    let mut oracle = dz.clone();
+    let _ = oracle.recompute_full(1e-13, 500);
+    let err = l1(dz.ranks(), oracle.ranks());
+    assert!(err < 1e-10, "ADV-01 stale-mass corruption reproduced: L1={err}");
+}
+
+/// ADV-02: mutation batch order must produce bit-identical BSP ranks.
+#[test]
+fn dzig_adv02_bsp_order_invariance() {
+    let g = WeightedCsr::synth_directed(40, 4, 1, 99);
+    let mut base_edges = Vec::new();
+    for u in 0..g.num_nodes() {
+        for &v in g.out_targets(u) {
+            base_edges.push((u, v));
+        }
+    }
+    let mut a = DzigPageRank::new(40, &base_edges, 0.85, 1e-13, 300);
+    let mut b = a.clone();
+    let batch_fwd = vec![
+        EdgeMutation::Insert(0, 15),
+        EdgeMutation::Insert(3, 22),
+        EdgeMutation::Delete(5, g.out_targets(5)[0]),
+    ];
+    let mut batch_rev = batch_fwd.clone();
+    batch_rev.reverse();
+
+    let _ = a.apply_batch(&batch_fwd, 1e-12, 300);
+    let _ = b.apply_batch(&batch_rev, 1e-12, 300);
+    assert_eq!(a.ranks(), b.ranks(), "ADV-02 BSP order dependence");
+}
+
+/// ChatGPT audit: interrupted DZiG frontier (`max_iters=1`) followed by `apply_batch(&[], ...)`
+/// must preserve the unfinished frontier and converge to the full oracle.
+#[test]
+fn dzig_interrupted_frontier_preserved_across_batches() {
+    let g = WeightedCsr::synth_directed(40, 4, 1, 99);
+    let mut base_edges = Vec::new();
+    for u in 0..g.num_nodes() {
+        for &v in g.out_targets(u) {
+            base_edges.push((u, v));
+        }
+    }
+    let mut intr = DzigPageRank::new(40, &base_edges, 0.85, 1e-13, 300);
+    let batch = vec![EdgeMutation::Insert(0, 15), EdgeMutation::Insert(3, 22)];
+    let _ = intr.apply_batch(&batch, 1e-13, 1);
+    let _ = intr.apply_batch(&[], 1e-13, 400);
+    let mut oracle = intr.clone();
+    let _ = oracle.recompute_full(1e-13, 400);
+    assert!(l1(intr.ranks(), oracle.ranks()) < 1e-9, "interrupted frontier lost");
+}
+
+/// ADV-09: empty stamp must be rejected on revise, and NaN priority must never enter AttentionBag.
+#[test]
+fn evidence_adv09_rejects_empty_stamp_and_nan_priority() {
+    let valid = EvidenceRecord::atomic(1, 2.0, 0.0, 1.0);
+    let empty_rec = EvidenceRecord {
+        truth: TruthValue::new(2.0, 0.0, 1.0),
+        stamp: Stamp::from_ids(Vec::new()),
+    };
+    assert!(valid.revise(&empty_rec).is_err(), "empty stamp inflated confidence");
+
+    let mut bag: AttentionBag<u32> = AttentionBag::new(8);
+    let _ = bag.put(AttentionItem { id: 1, priority: 0.5, durability: 0.9, payload: 10 });
+    let _ = bag.put(AttentionItem { id: 2, priority: f32::NAN, durability: 0.9, payload: 99 });
+    let top = bag.pop_highest().unwrap();
+    assert_eq!(top.id, 1, "NaN priority hijacked pop_highest");
+}
+
+/// ADV-10: VeilSolver with induced A×A contraction must perform strictly sublinear edge visits
+/// on localized queries AND certify an unconditionally sound L1 bound even on BA super-hubs.
+#[test]
+fn veil_adv10_cold_solve_is_sublinear_and_certifies_bound() {
+    let sbm = WeightedCsr::synth_watts_strogatz(5_000, 6, 0.02, 2026);
+    let rep = VeilSolver::solve_certified(&sbm, &[250], 0.20, &[], None, 0.10, 16, 12);
+    let exact = exact_ppr_power_iter(&sbm, &[250], 0.20, 1e-13, 500);
+    let err = l1(&rep.approx_ppr, &exact);
+    assert!(rep.certified);
+    assert!(err <= rep.cert.guaranteed_l1_bound + 1e-9);
+    assert!(
+        rep.active_edge_visits < sbm.num_edges() as u64,
+        "ADV-10 localized query scanned too many edges: {} >= {}",
+        rep.active_edge_visits,
+        sbm.num_edges()
+    );
+
+    // Adversarial super-hub check (BA node 0): certificate must remain 100% sound.
+    let ba = WeightedCsr::synth_barabasi_albert(2_000, 4, 2026);
+    let hub = VeilSolver::solve_certified(&ba, &[0], 0.20, &[], None, 0.15, 32, 8);
+    let exact_ba = exact_ppr_power_iter(&ba, &[0], 0.20, 1e-13, 500);
+    assert!(l1(&hub.approx_ppr, &exact_ba) <= hub.cert.guaranteed_l1_bound + 1e-9);
+}

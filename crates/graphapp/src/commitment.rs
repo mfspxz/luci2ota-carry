@@ -252,7 +252,6 @@ pub struct CommitmentUpdateStats {
 pub struct BlockCommitment {
     n_items: usize,
     block_size: usize,
-    n_blocks: usize,
     base: usize,
     alg: HashAlg,
     tree: Vec<[u8; 32]>,
@@ -291,7 +290,6 @@ impl BlockCommitment {
         BlockCommitment {
             n_items,
             block_size: bs,
-            n_blocks,
             base,
             alg,
             tree,
@@ -328,8 +326,13 @@ impl BlockCommitment {
         self.dirty_blocks_buf.clear();
 
         for &idx in dirty_indices {
+            assert!(
+                idx < self.n_items,
+                "dirty index {idx} out of bounds for n_items={}",
+                self.n_items
+            );
             let b = idx / self.block_size;
-            if b < self.n_blocks && self.dirty_gen[b] != gen {
+            if self.dirty_gen[b] != gen {
                 self.dirty_gen[b] = gen;
                 self.dirty_blocks_buf.push(b);
             }
@@ -432,6 +435,7 @@ pub struct EncodedVector {
 #[derive(Clone, Debug)]
 pub struct QuantizedInt8 {
     pub dim: usize,
+    pub seed: u64,
     pub scale: f32,
     pub values: Vec<i8>,
 }
@@ -440,6 +444,7 @@ pub struct QuantizedInt8 {
 #[derive(Clone, Debug)]
 pub struct BinaryFingerprint {
     pub dim: usize,
+    pub seed: u64,
     pub words: Vec<u64>,
 }
 
@@ -457,13 +462,19 @@ pub struct AdaptiveEncoder {
 
 impl AdaptiveEncoder {
     pub fn choose_dim(&self, unique_terms: usize, entropy_hint: f64) -> usize {
+        assert!(
+            entropy_hint.is_finite(),
+            "entropy_hint must be finite, got {entropy_hint}"
+        );
+        let lo = self.min_dim.max(1);
+        let hi = self.max_dim.max(lo);
         let reg_bits = if self.registry_size <= 1 {
             0
         } else {
             (self.registry_size as f64).log2().ceil() as usize
         };
         let ent_bits = entropy_hint.max(0.0).ceil() as usize;
-        (unique_terms + reg_bits + ent_bits).clamp(self.min_dim.max(1), self.max_dim.max(1))
+        unique_terms.saturating_add(reg_bits).saturating_add(ent_bits).clamp(lo, hi)
     }
 
     #[inline]
@@ -482,6 +493,7 @@ impl AdaptiveEncoder {
         let dim = dim.max(1);
         let mut vec = vec![0.0f32; dim];
         for &(tok, w) in features {
+            assert!(w.is_finite(), "feature weight must be finite, got {w}");
             for (d, slot) in vec.iter_mut().enumerate() {
                 *slot += w * Self::basis_weight(self.seed, tok, d);
             }
@@ -514,7 +526,10 @@ impl AdaptiveEncoder {
     /// Cosine similarity between two equal-dimension encoded vectors.
     #[inline]
     pub fn cosine(a: &EncodedVector, b: &EncodedVector) -> f32 {
-        assert_eq!(a.dim, b.dim);
+        assert_eq!(a.dim, b.dim, "EncodedVector dimension mismatch: {} != {}", a.dim, b.dim);
+        assert_eq!(a.seed, b.seed, "EncodedVector basis seed mismatch: {} != {}", a.seed, b.seed);
+        assert_eq!(a.values.len(), a.dim);
+        assert_eq!(b.values.len(), b.dim);
         a.values.iter().zip(&b.values).map(|(&x, &y)| x * y).sum()
     }
 
@@ -535,6 +550,7 @@ impl AdaptiveEncoder {
             .collect();
         QuantizedInt8 {
             dim: v.dim,
+            seed: v.seed,
             scale,
             values,
         }
@@ -542,7 +558,10 @@ impl AdaptiveEncoder {
 
     /// Approximate cosine similarity from two symmetric `i8` vectors.
     pub fn cosine_int8(a: &QuantizedInt8, b: &QuantizedInt8) -> f32 {
-        assert_eq!(a.dim, b.dim);
+        assert_eq!(a.dim, b.dim, "QuantizedInt8 dimension mismatch: {} != {}", a.dim, b.dim);
+        assert_eq!(a.seed, b.seed, "QuantizedInt8 basis seed mismatch: {} != {}", a.seed, b.seed);
+        assert_eq!(a.values.len(), a.dim);
+        assert_eq!(b.values.len(), b.dim);
         let dot: i32 = a
             .values
             .iter()
@@ -560,13 +579,20 @@ impl AdaptiveEncoder {
                 words[i >> 6] |= 1u64 << (i & 63);
             }
         }
-        BinaryFingerprint { dim: v.dim, words }
+        BinaryFingerprint {
+            dim: v.dim,
+            seed: v.seed,
+            words,
+        }
     }
 
     /// Normalized Hamming similarity in `[-1.0, 1.0]` (`1 - 2 * hamming / dim`).
     #[inline]
     pub fn binary_similarity(a: &BinaryFingerprint, b: &BinaryFingerprint) -> f32 {
-        assert_eq!(a.dim, b.dim);
+        assert_eq!(a.dim, b.dim, "BinaryFingerprint dimension mismatch: {} != {}", a.dim, b.dim);
+        assert_eq!(a.seed, b.seed, "BinaryFingerprint basis seed mismatch: {} != {}", a.seed, b.seed);
+        assert_eq!(a.words.len(), a.dim.div_ceil(64));
+        assert_eq!(b.words.len(), b.dim.div_ceil(64));
         let hamming: u32 = a
             .words
             .iter()

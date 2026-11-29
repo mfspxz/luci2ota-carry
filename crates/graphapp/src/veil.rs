@@ -109,9 +109,13 @@ impl VeilSolver {
         let mut cur_gen = 0u32;
         let mut boundary_res: Vec<(u32, f64)> = Vec::new();
 
+        let mut adj_a_off: Vec<usize> = Vec::new();
+        let mut adj_a_edges: Vec<(usize, f64)> = Vec::new();
+
         loop {
-            // 1. Contract inactive exterior I into exact boundary injection B_in[u] for u in A.
-            //    When exterior is identically zero (`zero_exterior`), B_in[u] == 0.0 identically!
+            // 1. Contract inactive exterior I into exact boundary injection B_in[u] for u in A,
+            //    and build the compact induced A×A transition list `adj_a` ONCE per outer round
+            //    so inner iterations touch ONLY induced edges inside A (never re-scanning ∂A!).
             if !zero_exterior {
                 for &u in &active {
                     let ui = u as usize;
@@ -135,32 +139,42 @@ impl VeilSolver {
                 }
             }
 
-            // 2. Solve reduced PageRank strictly inside active region A.
-            let inner_tol = (target_l1_tol * alpha * 0.05).clamp(1e-12, 1e-6);
-            let mut last_internal_res = 0.0f64;
-            for _iter in 0..200 {
-                for &u in &active {
-                    next_a[u as usize] = seed_vec[u as usize] + b_in[u as usize];
-                }
-                for &u in &active {
-                    let ui = u as usize;
-                    let xu = x[ui];
-                    if xu == 0.0 {
-                        continue;
-                    }
-                    let dw = graph.out_weight_sum(u);
-                    if dw == 0.0 {
-                        next_a[ui] += one_m_a * xu;
-                        continue;
-                    }
-                    let scale = one_m_a * xu / dw;
+            adj_a_off.clear();
+            adj_a_edges.clear();
+            adj_a_off.push(0);
+            for &u in &active {
+                let dw = graph.out_weight_sum(u);
+                if dw == 0.0 {
+                    adj_a_edges.push((u as usize, one_m_a));
+                } else {
+                    let inv = one_m_a / dw;
                     let targets = graph.out_targets(u);
                     let weights = graph.out_weights(u);
                     active_edge_visits += targets.len() as u64;
                     for (&v, &ew) in targets.iter().zip(weights.iter()) {
                         if in_active[v as usize] {
-                            next_a[v as usize] += scale * (ew as f64);
+                            adj_a_edges.push((v as usize, inv * (ew as f64)));
                         }
+                    }
+                }
+                adj_a_off.push(adj_a_edges.len());
+            }
+
+            // 2. Solve reduced PageRank strictly on the compact induced A×A graph.
+            let inner_tol = (target_l1_tol * alpha * 0.05).clamp(1e-12, 1e-6);
+            for _iter in 0..200 {
+                for &u in &active {
+                    next_a[u as usize] = seed_vec[u as usize] + b_in[u as usize];
+                }
+                for (ai, &u) in active.iter().enumerate() {
+                    let xu = x[u as usize];
+                    if xu == 0.0 {
+                        continue;
+                    }
+                    let slice = &adj_a_edges[adj_a_off[ai]..adj_a_off[ai + 1]];
+                    active_edge_visits += slice.len() as u64;
+                    for &(vi, trans) in slice {
+                        next_a[vi] += xu * trans;
                     }
                 }
                 let mut diff = 0.0f64;
@@ -169,14 +183,13 @@ impl VeilSolver {
                     diff += (next_a[ui] - x[ui]).abs();
                     x[ui] = next_a[ui];
                 }
-                last_internal_res = diff;
                 if diff <= inner_tol {
                     break;
                 }
             }
 
-            // 3. Localized O(|E(A)|) boundary residual pass (serves BOTH exact
-            //    certificate when `zero_exterior` AND expansion ranking!).
+            // 3. Single localized O(|E_out(A)|) pass computing BOTH exact internal residual on A
+            //    and exact boundary residual on ∂A simultaneously!
             cur_gen = cur_gen.wrapping_add(1);
             if cur_gen == 0 {
                 b_gen.fill(0);
@@ -186,13 +199,18 @@ impl VeilSolver {
             let mut boundary_l1 = 0.0f64;
             let mut active_mass = 0.0f64;
             for &u in &active {
-                let xu = x[u as usize];
+                next_a[u as usize] = seed_vec[u as usize] + b_in[u as usize];
+            }
+            for &u in &active {
+                let ui = u as usize;
+                let xu = x[ui];
                 active_mass += xu;
                 if xu == 0.0 {
                     continue;
                 }
                 let dw = graph.out_weight_sum(u);
                 if dw == 0.0 {
+                    next_a[ui] += one_m_a * xu;
                     continue;
                 }
                 let scale = one_m_a * xu / dw;
@@ -201,8 +219,10 @@ impl VeilSolver {
                 active_edge_visits += targets.len() as u64;
                 for (&v, &ew) in targets.iter().zip(weights.iter()) {
                     let vi = v as usize;
-                    if !in_active[vi] {
-                        let flux = scale * (ew as f64);
+                    let flux = scale * (ew as f64);
+                    if in_active[vi] {
+                        next_a[vi] += flux;
+                    } else {
                         if b_gen[vi] != cur_gen {
                             b_gen[vi] = cur_gen;
                             b_acc[vi] = flux;
@@ -216,39 +236,10 @@ impl VeilSolver {
             }
 
             let cert = if zero_exterior {
-                // Exact theorem: when x[I] == 0 and all seeds ∈ A,
-                // r[w] = 0 for all w ∉ A ∪ ∂A, and r[v] = b_acc[v] >= 0 on ∂A,
-                // while internal residual on A is bounded by `last_internal_res`.
-                // Recomputing exact internal residual on A in O(|E(A)|) makes
-                // the certificate 100% exact (identical to global verify_ppr_residual_bound).
-                for &u in &active {
-                    next_a[u as usize] = seed_vec[u as usize];
-                }
-                for &u in &active {
-                    let xu = x[u as usize];
-                    if xu == 0.0 {
-                        continue;
-                    }
-                    let dw = graph.out_weight_sum(u);
-                    if dw == 0.0 {
-                        next_a[u as usize] += one_m_a * xu;
-                        continue;
-                    }
-                    let scale = one_m_a * xu / dw;
-                    let targets = graph.out_targets(u);
-                    let weights = graph.out_weights(u);
-                    active_edge_visits += targets.len() as u64;
-                    for (&v, &ew) in targets.iter().zip(weights.iter()) {
-                        if in_active[v as usize] {
-                            next_a[v as usize] += scale * (ew as f64);
-                        }
-                    }
-                }
                 let mut exact_a_res = 0.0f64;
                 for &u in &active {
                     exact_a_res += (next_a[u as usize] - x[u as usize]).abs();
                 }
-                let _ = last_internal_res;
                 let residual_l1 = exact_a_res + boundary_l1;
                 PprErrorCertificate {
                     residual_l1,
@@ -256,7 +247,6 @@ impl VeilSolver {
                     approx_mass: active_mass,
                 }
             } else {
-                // Non-zero prior exterior: exact global verification, honestly accounted.
                 active_edge_visits += graph.num_edges() as u64;
                 verify_ppr_residual_bound(graph, &clean_seeds, alpha, &x)
             };
