@@ -1,0 +1,6 @@
+{"id": "arXiv:2608.16339", "verified": "web-search", "status": "read-abstract-only", "use": "active-set PPR; our PCG variant slower than ACL in bench"}
+{"id": "arXiv:2609.12076", "verified": "web-search", "status": "read-abstract-only"}
+{"id": "arXiv:2609.14918", "verified": "web-search", "status": "read-abstract-only"}
+{"id": "arXiv:2610.06959", "verified": "web-search", "status": "read-abstract-only"}
+{"id": "pdclab/graphbolt@7c2792c", "verified": "built with OpenMP", "status": "executable; head-to-head benchmark NOT yet run"}
+{"id": "OpenNARS-ONA@dc4efd0", "verified": "built+ran", "status": "executable"}

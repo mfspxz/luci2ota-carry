@@ -1,0 +1,48 @@
+    Finished `release` profile [optimized] target(s) in 13.19s
+     Running `target/release/spec0005-bench`
+=== SPEC-0005 Controlled Performance Benchmark (x86_64 AVX2+FMA) ===
+
+--- [1] FocalLens (100k-node, 1.2M-edge SBM, cap=128) ---
+  setup: build_sbm=176.3 ms (20.4 MB, 1200000 directed edges) | preallocate_scratch=0.37 ms
+  warm switch (handle):        p50=    40 ns  p95=    40 ns  p99=    40 ns  cycles=210
+  warm switch (seed lookup):   p50=    41 ns  p95=    42 ns  p99=    52 ns  cycles=200
+  cold 128-node view (light):  p50=  8.75 us  p95= 10.75 us  p99= 42.22 us  cycles=21876
+  cold 128-node view (full):   p50=122.23 us  p95=196.49 us  p99=241.58 us  cycles=299511
+  compare 8 contexts (bitset): p50=  2.98 us  p95=  3.01 us  p99=  8.04 us  cycles=7597
+  compare 8 contexts (mat):    p50= 55.35 us  p95= 84.49 us  p99=118.53 us
+  64 summaries (SIMD AVX2):    p50=  1.59 us  p95=  1.80 us  p99=  4.57 us  cycles=4447
+  64 summaries (scalar):       p50=  2.31 us  p95=  2.34 us  p99=  3.70 us  cycles=5847
+
+--- [2] Local PageRank: ACL (gen-scratch) vs Active-Set PCG (arXiv:2609.12076 arm) ---
+  alpha=0.15 eps=1e-4 | ACL: p50= 162.5 us p99=1232.6 us edges=7053    mass=1.000000 F1=0.995 | ActiveSet-PCG: p50=  328.7 us edges=37931   mass=1.000002 F1=1.000
+  alpha=0.05 eps=1e-4 | ACL: p50= 290.0 us p99= 420.5 us edges=15671   mass=1.000000 F1=1.000 | ActiveSet-PCG: p50=  579.2 us edges=86214   mass=1.000001 F1=1.000
+  alpha=0.01 eps=2e-4 | ACL: p50= 320.9 us p99= 354.9 us edges=17822   mass=1.000000 F1=1.000 | ActiveSet-PCG: p50=  562.5 us edges=95645   mass=1.000000 F1=1.000
+
+--- [3] Dense-Pull CSR PageRank (Numerical Kernel, Target >= 100M edges/s) ---
+  1k-uniform     N=1000    E=10000    build=   0.7ms | scalar= 590.0M edges/s | simd-2w= 392.9M edges/s | max_diff=2.3e-10 ram=0.2MB
+  10k-uniform    N=10000   E=100000   build=   7.6ms | scalar= 486.0M edges/s | simd-2w= 215.4M edges/s | max_diff=4.4e-11 ram=1.7MB
+  100k-uniform   N=100000  E=1000000  build=  94.8ms | scalar= 477.9M edges/s | simd-2w= 453.4M edges/s | max_diff=5.5e-12 ram=17.4MB
+  100k-skew-hub  N=100000  E=891800   build=  85.0ms | scalar= 392.6M edges/s | simd-2w= 362.2M edges/s | max_diff=2.9e-10 ram=15.7MB
+  1M-uniform     N=1000000 E=10000000 build=3850.1ms | scalar= 260.8M edges/s | simd-2w= 346.0M edges/s | max_diff=6.8e-13 ram=173.6MB
+
+--- [4] Adaptive Frontier BFS (Push vs Pull vs Direction-Switching, 100k-node skewed) ---
+  push-only: 9.22 ms (889221 edge_checks) | pull-only: 12.65 ms (2119955 edge_checks) | adaptive: 4.19 ms (290014 edge_checks, push=6 pull=2) [exact dist match]
+
+--- [5] Block Commitment Crossover (N=100,000 states, block_size=64: SHA-256 vs BLAKE3) ---
+  full-state linear hash: SHA-256=5255.4 us | BLAKE3=1926.1 us (2.73x faster)
+  dirty=1      ( 0.00%): SHA256-incr=   18.5 us (   1 blocks) | BLAKE3-incr=    4.6 us (  12 hashes) | vs full-B3=419.64x
+  dirty=10     ( 0.01%): SHA256-incr=  102.5 us (  10 blocks) | BLAKE3-incr=   36.1 us (  92 hashes) | vs full-B3=53.43x
+  dirty=100    ( 0.10%): SHA256-incr=  809.2 us ( 100 blocks) | BLAKE3-incr=  272.0 us ( 598 hashes) | vs full-B3=7.08x
+  dirty=1000   ( 1.00%): SHA256-incr= 5414.7 us (1000 blocks) | BLAKE3-incr= 1911.1 us (2567 hashes) | vs full-B3=1.01x
+  dirty=10000  (10.00%): SHA256-incr= 7878.5 us (1563 blocks) | BLAKE3-incr= 2941.5 us (3131 hashes) | vs full-B3=0.65x
+  dirty=50000  (50.00%): SHA256-incr= 8628.6 us (1563 blocks) | BLAKE3-incr= 2880.2 us (3131 hashes) | vs full-B3=0.67x
+
+--- [6] Adaptive Feature Encoder (RFC §4): Exact vs Float32 vs Int8 vs 1-bit Binary ---
+  dim=32  | encode= 1324 ns/doc | recall@10: f32=0.90 (128B)  int8=0.90 (32B)  1-bit=0.90 (4B)
+  dim=64  | encode= 3176 ns/doc | recall@10: f32=0.90 (256B)  int8=0.90 (64B)  1-bit=0.90 (8B)
+  dim=128 | encode= 5280 ns/doc | recall@10: f32=0.90 (512B)  int8=0.90 (128B)  1-bit=0.90 (16B)
+  dim=256 | encode=10401 ns/doc | recall@10: f32=0.90 (1024B)  int8=0.90 (256B)  1-bit=0.90 (32B)
+
+--- [7] Resumable Sessions & Generation-Stamped ALT A* ---
+  TspSession (N=400): init_steps=79800 (greedy=9894.9) -> +50k refine=9621.0 -> converged=8356.9 (total_work=763217)
+  ALT A* (10k nodes, gen-scratch, exact w=1.0): p50=451.3 us  p95=1838.4 us  p99=2537.7 us

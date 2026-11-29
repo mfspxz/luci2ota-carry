@@ -1,0 +1,29 @@
+{
+ "host": "devbox linux x86_64 AVX2+FMA, shared VM, single run",
+ "commit": "453d49c1301bc681ed104341efe48fceed26e2c6",
+ "raw": "RAW/spec0005-bench-release-round1.log",
+ "activeset_pcg_p50_us": {
+  "alpha015": 328.7,
+  "alpha005": 579.2,
+  "alpha001": 562.5
+ },
+ "acl_p50_us": {
+  "alpha015": 162.5,
+  "alpha005": 290.0,
+  "alpha001": 320.9
+ },
+ "dense_pull_edges_per_s_M": {
+  "k1_scalar": 590.0,
+  "k1_2w": 392.9,
+  "k10_scalar": 486.0,
+  "k10_2w": 215.4,
+  "k100_scalar": 477.9,
+  "k100_2w": 453.4,
+  "M1_scalar": 260.8,
+  "M1_2w": 346.0
+ },
+ "caveats": [
+  "n=1 process run; percentiles are within-run only",
+  "no external baseline (GraphBolt binary built at /tmp/polaris-omega/graphbolt_pr but not yet run head-to-head)"
+ ]
+}
