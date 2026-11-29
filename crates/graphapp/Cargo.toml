@@ -26,3 +26,7 @@ path = "src/bin/focal_bench.rs"
 [[bin]]
 name = "spec0005-bench"
 path = "src/bin/spec0005_bench.rs"
+
+[[bin]]
+name = "research-bench"
+path = "src/bin/research_bench.rs"

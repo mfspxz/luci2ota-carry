@@ -115,7 +115,8 @@ fn active_set_pcg_and_resumable_sessions_match_oracles() {
         1e-4,
         Budget::steps(50_000),
         &mut scratch,
-    );
+    )
+    .expect("SBM is symmetric so Active-Set PCG must succeed");
     let mass = pcg.value.probability_mass + pcg.value.residual_mass;
     assert!((mass - 1.0).abs() < 1e-3, "pcg mass={mass}");
     let hits = pcg

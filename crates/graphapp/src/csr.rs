@@ -427,6 +427,126 @@ impl WeightedCsr {
         self.total_weight
     }
 
+    /// Exact structural symmetry check (`W[u][v] == W[v][u]` for all edges).
+    /// Required precondition for symmetric positive-definite (SPD) solvers such
+    /// as Active-Set PCG, which must fail closed on general directed graphs.
+    pub fn is_symmetric(&self) -> bool {
+        for u in 0..self.n {
+            let out_t = self.out_targets(u);
+            let out_w = self.out_weights(u);
+            let in_s = self.in_sources(u);
+            let in_w = self.in_weights(u);
+            if out_t.len() != in_s.len() {
+                return false;
+            }
+            let mut a: Vec<(u32, u32)> = out_t
+                .iter()
+                .zip(out_w.iter())
+                .map(|(&v, &w)| (v, w.to_bits()))
+                .collect();
+            let mut b: Vec<(u32, u32)> = in_s
+                .iter()
+                .zip(in_w.iter())
+                .map(|(&v, &w)| (v, w.to_bits()))
+                .collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            if a != b {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Barabasi-Albert preferential-attachment undirected scale-free graph
+    /// (irregular heavy-tailed degree distribution; non-SBM benchmark workload).
+    pub fn synth_barabasi_albert(n: u32, m_attach: usize, seed: u64) -> Self {
+        let m = m_attach.max(1);
+        let init = (m + 1).min(n as usize);
+        let mut rng = Rng::new(seed);
+        let mut edges: Vec<(u32, u32, f32)> = Vec::with_capacity(n as usize * m);
+        // Stub pool: vertex u appears deg(u) times for O(1) preferential sampling.
+        let mut stubs: Vec<u32> = Vec::with_capacity(n as usize * m * 2);
+
+        for u in 0..init as u32 {
+            for v in (u + 1)..init as u32 {
+                edges.push((u, v, 1.0));
+                stubs.push(u);
+                stubs.push(v);
+            }
+        }
+
+        let mut chosen = Vec::with_capacity(m);
+        for u in init as u32..n {
+            chosen.clear();
+            let mut tries = 0usize;
+            while chosen.len() < m && tries < m * 16 {
+                tries += 1;
+                let target = if stubs.is_empty() {
+                    (rng.next_u64() % u as u64) as u32
+                } else {
+                    stubs[(rng.next_u64() as usize) % stubs.len()]
+                };
+                if target != u && !chosen.contains(&target) {
+                    chosen.push(target);
+                }
+            }
+            for &t in &chosen {
+                edges.push((u, t, 1.0));
+                stubs.push(u);
+                stubs.push(t);
+            }
+        }
+
+        let node_kind = (0..n).map(|i| (i % 8) as u16).collect();
+        let node_weight = vec![1.0f32; n as usize];
+        Self::from_undirected_edges(n, &edges, node_kind, node_weight)
+    }
+
+    /// Watts-Strogatz small-world undirected graph (high clustering + short
+    /// random shortcuts — irregular non-SBM topology for routing & clustering).
+    pub fn synth_watts_strogatz(n: u32, k_even: u32, rewire_prob: f64, seed: u64) -> Self {
+        assert!(n >= 6);
+        let half_k = (k_even / 2).max(1).min((n - 1) / 2);
+        let mut rng = Rng::new(seed);
+        let mut edges: Vec<(u32, u32, f32)> = Vec::with_capacity(n as usize * half_k as usize);
+        for u in 0..n {
+            for step in 1..=half_k {
+                let mut v = (u + step) % n;
+                let p = (rng.next_u64() & 0xFFFF_FFFF) as f64 / u32::MAX as f64;
+                if p < rewire_prob {
+                    let mut cand = (rng.next_u64() % n as u64) as u32;
+                    if cand == u {
+                        cand = (cand + 1) % n;
+                    }
+                    v = cand;
+                }
+                edges.push((u, v, 1.0));
+            }
+        }
+        let node_kind = (0..n).map(|i| (i % 8) as u16).collect();
+        let node_weight = vec![1.0f32; n as usize];
+        Self::from_undirected_edges(n, &edges, node_kind, node_weight)
+    }
+
+    /// Canonical real-world Zachary Karate Club undirected network (34 nodes,
+    /// 78 undirected edges — famous real-world irregular social graph benchmark).
+    pub fn karate_club() -> Self {
+        const EDGES: &[(u32, u32)] = &[
+            (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7), (0, 8), (0, 10), (0, 11),
+            (0, 12), (0, 13), (0, 17), (0, 19), (0, 21), (0, 31), (1, 2), (1, 3), (1, 7), (1, 13),
+            (1, 17), (1, 19), (1, 21), (1, 30), (2, 3), (2, 7), (2, 8), (2, 9), (2, 13), (2, 27),
+            (2, 28), (2, 32), (3, 7), (3, 12), (3, 13), (4, 6), (4, 10), (5, 6), (5, 10), (5, 16),
+            (6, 16), (8, 30), (8, 32), (8, 33), (9, 33), (13, 33), (14, 32), (14, 33), (15, 32),
+            (15, 33), (18, 32), (18, 33), (19, 33), (20, 32), (20, 33), (22, 32), (22, 33),
+            (23, 25), (23, 27), (23, 29), (23, 32), (23, 33), (24, 25), (24, 27), (24, 31),
+            (25, 31), (26, 29), (26, 33), (27, 33), (28, 31), (28, 33), (29, 32), (29, 33),
+            (30, 32), (30, 33), (31, 32), (31, 33), (32, 33),
+        ];
+        let weighted: Vec<(u32, u32, f32)> = EDGES.iter().map(|&(u, v)| (u, v, 1.0)).collect();
+        Self::from_undirected_edges(34, &weighted, vec![0; 34], vec![1.0; 34])
+    }
+
     /// Approximate heap footprint in bytes.
     pub fn bytes_footprint(&self) -> usize {
         self.out_offsets.len() * 4

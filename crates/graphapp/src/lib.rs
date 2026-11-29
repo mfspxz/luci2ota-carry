@@ -43,7 +43,9 @@ pub mod backend;
 pub mod classes;
 pub mod commitment;
 pub mod csr;
+pub mod dzig;
 pub mod engine;
+pub mod evidence;
 pub mod focal;
 pub mod hlc;
 pub mod journal;
@@ -51,14 +53,17 @@ pub mod kernels;
 pub mod merge;
 pub mod selfcorrect;
 pub mod sha256;
+pub mod turtle_ant;
 pub mod util;
+pub mod veil;
 
 pub use anytime::{
     anytime_landmark_astar, anytime_landmark_astar_with_scratch, anytime_tsp_2opt,
-    anytime_tsp_multistart, beam_search_paths, local_push_ppr, local_push_ppr_active_set,
-    local_push_ppr_with_scratch, tour_cost, ucb1_rollout_rank, AnytimeResult, ArmEstimate,
-    AstarScratch, BeamConfig, Budget, LandmarkIndex, LocalPprResult, PathSolution, PprScratch,
-    PprSession, RankedPath, TspSession, TspSolution, WorkAccounting,
+    anytime_tsp_multistart, beam_search_paths, exact_ppr_power_iter, local_push_ppr,
+    local_push_ppr_active_set, local_push_ppr_with_scratch, tour_cost, ucb1_rollout_rank,
+    verify_ppr_residual_bound, AnytimeResult, ArmEstimate, AstarScratch, BeamConfig, Budget,
+    LandmarkIndex, LocalPprResult, PathSolution, PprErrorCertificate, PprScratch, PprSession,
+    RankedPath, TspSession, TspSolution, WorkAccounting,
 };
 pub use backend::{
     Backend, DeliverWork, DeliveryScratch, ParallelBackend, SequentialBackend,
@@ -68,7 +73,12 @@ pub use commitment::{
     CommitmentUpdateStats, EncodedVector, HashAlg, QuantizedInt8,
 };
 pub use csr::WeightedCsr;
+pub use dzig::{DzigBatchStats, DzigPageRank, EdgeMutation};
 pub use engine::{ActorClass, Engine, Env, Mailbox, MailboxHeader, Outbox};
+pub use evidence::{
+    AttentionBag, AttentionItem, EvidenceOverlap, EvidenceRecord, EvidenceVerdict, Stamp,
+    TruthValue,
+};
 pub use focal::{
     dot32_scalar, dot32_simd, FastOverlap, FocalLens, FocalLensConfig, FocalScratch,
     FocalSubgraph, LaneHandle, LaneOverlap, QuotientSketch, SeamEdge, SparseBitset, SuperEdge,
@@ -82,6 +92,10 @@ pub use merge::{
     CyclePolicy, HOST_PROPOSER,
 };
 pub use selfcorrect::{CorrectionReport, ScGraph, ScMsg, ScState, SelfCorrect};
+pub use turtle_ant::{
+    exact_shortest_path_avoiding, repair_broken_edge, AntPolicy, RepairReport, TurtleAntConfig,
+};
+pub use veil::{VeilReport, VeilSolver};
 pub use hlc::Hlc;
 pub use journal::{
     verify_against_anchor, verify_chain, AnchorError, JournalAnchor, JournalRecord,

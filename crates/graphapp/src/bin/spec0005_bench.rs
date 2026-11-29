@@ -259,7 +259,8 @@ fn main() {
                 eps,
                 Budget::steps(50_000),
                 &mut ppr_scratch,
-            );
+            )
+            .expect("SBM is symmetric");
             pcg_edges = res.value.edge_visits;
             pcg_mass = res.value.probability_mass + res.value.residual_mass;
             let hits = res

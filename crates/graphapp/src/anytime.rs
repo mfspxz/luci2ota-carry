@@ -790,16 +790,26 @@ impl PprSession {
 }
 
 /// Active-Set SDD / Jacobi-Preconditioned Conjugate Gradient Local PageRank
-/// (motivated by Cui–Wei–Yang, arXiv:2609.12076, for symmetric/undirected
-/// nonnegative weighted graphs).
+/// (motivated by Cui–Wei–Yang, arXiv:2609.12076).
 ///
-/// Instead of bouncing `O(1/alpha)` single-node pushes inside the active set `S`,
-/// solves the strictly SPD restricted SDD linear system
-/// `(D_SS - (1 - alpha) W_SS) x_S = s_S` via Jacobi-preconditioned Conjugate
-/// Gradient (`O(1/sqrt(alpha))` inner matvecs), computes exact boundary
-/// residuals `r[v] = (1 - alpha) * sum_{u in S} W_uv * x_u`, expands `S` with
-/// boundary nodes where `r[v] / deg(v) >= epsilon`, and warm-starts the next
-/// solve. Preserves exact `p[u] = alpha * D_uu * x_u` and `sum(p) + sum(r) ≈ 1.0`.
+/// # Mathematical Validity & Precondition (FAIL-CLOSED)
+///
+/// Preconditioned Conjugate Gradient requires a **symmetric positive-definite
+/// (SPD)** system. General directed PageRank is NOT symmetric. Therefore this
+/// solver **fails closed** with `Err(...)` whenever `!graph.is_symmetric()`.
+///
+/// **Proof of SPD validity on symmetric nonnegative weighted graphs (`W = W^T >= 0`):**
+/// Let `D = diag(W 1)` and graph Laplacian `L = D - W` (positive semidefinite:
+/// `x^T L x = 1/2 Σ_{u,v} W_{uv}(x_u - x_v)^2 >= 0`). Then
+/// `M = D - (1 - α) W = α D + (1 - α) L`. On any active set `S` of vertices
+/// with positive degree (`D_uu > 0`), the principal submatrix `M_SS` is
+/// symmetric and satisfies `x_S^T M_SS x_S >= α min_{u∈S}(D_uu) ||x_S||_2^2 > 0`
+/// for all nonzero `x_S`, hence `M_SS` is strictly SPD with Jacobi-preconditioned
+/// condition number `κ(D_SS^{-1/2} M_SS D_SS^{-1/2}) <= (2 - α) / α`.
+///
+/// Solving `M_SS x_S = s_S`, setting `p[u] = α D_uu x_u` on `S`, and boundary
+/// residual `r[v] = (1 - α) Σ_{u∈S} W_{uv} x_u` on `∂S` yields exact
+/// probability conservation `Σ p + Σ r = 1` up to solver tolerance.
 pub fn local_push_ppr_active_set(
     graph: &WeightedCsr,
     seeds: &[u32],
@@ -807,9 +817,15 @@ pub fn local_push_ppr_active_set(
     epsilon: f64,
     budget: Budget,
     scratch: &mut PprScratch,
-) -> AnytimeResult<LocalPprResult> {
+) -> Result<AnytimeResult<LocalPprResult>, &'static str> {
     assert!(alpha > 0.0 && alpha < 1.0, "alpha must be in (0, 1)");
     assert!(epsilon > 0.0, "epsilon must be > 0");
+    if !graph.is_symmetric() {
+        return Err(
+            "Active-Set PCG requires a symmetric nonnegative weighted graph (W = W^T); \
+             use local_push_ppr_with_scratch for general directed graphs",
+        );
+    }
 
     let n = graph.num_nodes();
     let gen = scratch.prepare(n as usize);
@@ -817,7 +833,7 @@ pub fn local_push_ppr_active_set(
     clean_seeds.sort_unstable();
     clean_seeds.dedup();
     if clean_seeds.is_empty() {
-        return empty_ppr();
+        return Ok(empty_ppr());
     }
 
     // Active set `active` + O(1) membership via `scratch.in_queue_gen[u] == gen`
@@ -988,7 +1004,7 @@ pub fn local_push_ppr_active_set(
         scratch.r[ui] = r_cg.get(i).copied().unwrap_or(0.0).max(0.0);
     }
 
-    finalize_ppr_from_scratch(
+    Ok(finalize_ppr_from_scratch(
         graph,
         scratch,
         gen,
@@ -996,7 +1012,128 @@ pub fn local_push_ppr_active_set(
         steps_used,
         edge_visits,
         truncated,
-    )
+    ))
+}
+
+/// Analytical L1 error certificate for an approximate Personalized PageRank vector `x_hat`.
+///
+/// For `x = alpha * s + (1 - alpha) * P^T * x` with residual
+/// `r = alpha * s + (1 - alpha) * P^T * x_hat - x_hat`, since `||P^T||_1 <= 1`,
+/// `||x - x_hat||_1 <= ||r||_1 / alpha` holds unconditionally (VeilGraph verification bound).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PprErrorCertificate {
+    pub residual_l1: f64,
+    /// Mathematically guaranteed upper bound on `||x_exact - x_hat||_1`.
+    pub guaranteed_l1_bound: f64,
+    pub approx_mass: f64,
+}
+
+/// Compute the exact analytical residual `r = alpha * s + (1 - alpha) * P^T * x_hat - x_hat`
+/// and certified L1 error upper bound `||r||_1 / alpha`.
+pub fn verify_ppr_residual_bound(
+    graph: &WeightedCsr,
+    seeds: &[u32],
+    alpha: f64,
+    approx_p: &[f64],
+) -> PprErrorCertificate {
+    let n = graph.num_nodes() as usize;
+    assert_eq!(approx_p.len(), n);
+    let mut clean_seeds: Vec<u32> = seeds.iter().copied().filter(|&s| (s as usize) < n).collect();
+    clean_seeds.sort_unstable();
+    clean_seeds.dedup();
+
+    let mut rhs = vec![0.0f64; n];
+    if !clean_seeds.is_empty() {
+        let sm = alpha / clean_seeds.len() as f64;
+        for &s in &clean_seeds {
+            rhs[s as usize] += sm;
+        }
+    }
+
+    let one_m_a = 1.0 - alpha;
+    for (u, &xu) in approx_p.iter().enumerate() {
+        if xu == 0.0 {
+            continue;
+        }
+        let deg_w = graph.out_weight_sum(u as u32);
+        if deg_w == 0.0 {
+            rhs[u] += one_m_a * xu;
+            continue;
+        }
+        let scale = one_m_a * xu / deg_w;
+        let targets = graph.out_targets(u as u32);
+        let weights = graph.out_weights(u as u32);
+        for (&v, &w) in targets.iter().zip(weights.iter()) {
+            rhs[v as usize] += scale * (w as f64);
+        }
+    }
+
+    let mut residual_l1 = 0.0f64;
+    let mut approx_mass = 0.0f64;
+    for u in 0..n {
+        residual_l1 += (rhs[u] - approx_p[u]).abs();
+        approx_mass += approx_p[u];
+    }
+    PprErrorCertificate {
+        residual_l1,
+        guaranteed_l1_bound: residual_l1 / alpha,
+        approx_mass,
+    }
+}
+
+/// Independent converged dense power-iteration reference oracle for Personalized
+/// PageRank (`x = alpha * s + (1 - alpha) * P^T * x`), used to measure true
+/// `||x_exact - x_hat||_1` and validate residual bounds.
+pub fn exact_ppr_power_iter(
+    graph: &WeightedCsr,
+    seeds: &[u32],
+    alpha: f64,
+    tol: f64,
+    max_iters: usize,
+) -> Vec<f64> {
+    let n = graph.num_nodes() as usize;
+    let mut clean_seeds: Vec<u32> = seeds.iter().copied().filter(|&s| (s as usize) < n).collect();
+    clean_seeds.sort_unstable();
+    clean_seeds.dedup();
+    let mut x = vec![0.0f64; n];
+    if clean_seeds.is_empty() {
+        return x;
+    }
+    let s_mass = 1.0 / clean_seeds.len() as f64;
+    for &s in &clean_seeds {
+        x[s as usize] = s_mass;
+    }
+
+    let one_m_a = 1.0 - alpha;
+    let mut next = vec![0.0f64; n];
+    for _ in 0..max_iters {
+        next.fill(0.0);
+        for &s in &clean_seeds {
+            next[s as usize] += alpha * s_mass;
+        }
+        for (u, &xu) in x.iter().enumerate() {
+            if xu == 0.0 {
+                continue;
+            }
+            let deg_w = graph.out_weight_sum(u as u32);
+            if deg_w == 0.0 {
+                next[u] += one_m_a * xu;
+                continue;
+            }
+            let scale = one_m_a * xu / deg_w;
+            let targets = graph.out_targets(u as u32);
+            let weights = graph.out_weights(u as u32);
+            for (&v, &w) in targets.iter().zip(weights.iter()) {
+                next[v as usize] += scale * (w as f64);
+            }
+        }
+        let diff: f64 = x.iter().zip(&next).map(|(a, b)| (a - b).abs()).sum();
+        std::mem::swap(&mut x, &mut next);
+        if diff <= tol {
+            break;
+        }
+    }
+    x
 }
 
 fn empty_ppr() -> AnytimeResult<LocalPprResult> {

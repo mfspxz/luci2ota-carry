@@ -436,15 +436,17 @@ impl FocalSubgraph {
         }
     }
 
-    /// Lightweight cold view extraction (bounded BFS + sorted `nodes` +
-    /// `distances` + `SparseBitset` + `sig_vec`, skipping full induced-edge
-    /// and seam materialization until explicitly requested).
-    pub fn extract_light_with_scratch(
+    /// Lightweight cold view extraction with BOTH `max_nodes` and hard
+    /// `max_edge_scans` caps so a single high-degree hub vertex cannot exceed
+    /// the caller's edge-processing work budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_light_bounded(
         lane_id: u64,
         graph: &WeightedCsr,
         seeds: &[u32],
         max_hops: u8,
         max_nodes: usize,
+        max_edge_scans: u64,
         tick: u64,
         scratch: &mut FocalScratch,
     ) -> Self {
@@ -475,7 +477,7 @@ impl FocalSubgraph {
         let mut edges_scanned = 0u64;
         let mut truncated = false;
 
-        while q_head < scratch.bfs_queue.len() {
+        'bfs: while q_head < scratch.bfs_queue.len() {
             let (u, dist) = scratch.bfs_queue[q_head];
             q_head += 1;
             if dist >= max_hops {
@@ -483,20 +485,21 @@ impl FocalSubgraph {
             }
             let targets = graph.out_targets(u);
             for &v in targets {
+                if edges_scanned >= max_edge_scans {
+                    truncated = true;
+                    break 'bfs;
+                }
                 edges_scanned += 1;
                 let vi = v as usize;
                 if scratch.seen_gen[vi] != gen {
                     if raw_nodes.len() >= cap {
                         truncated = true;
-                        break;
+                        break 'bfs;
                     }
                     scratch.seen_gen[vi] = gen;
                     raw_nodes.push((v, dist + 1));
                     scratch.bfs_queue.push((v, dist + 1));
                 }
-            }
-            if raw_nodes.len() >= cap && truncated {
-                break;
             }
         }
 
@@ -534,6 +537,30 @@ impl FocalSubgraph {
             created_tick: tick,
             last_active_tick: tick,
         }
+    }
+
+    /// Lightweight cold view extraction (bounded BFS + sorted `nodes` +
+    /// `distances` + `SparseBitset` + `sig_vec`, skipping full induced-edge
+    /// and seam materialization until explicitly requested).
+    pub fn extract_light_with_scratch(
+        lane_id: u64,
+        graph: &WeightedCsr,
+        seeds: &[u32],
+        max_hops: u8,
+        max_nodes: usize,
+        tick: u64,
+        scratch: &mut FocalScratch,
+    ) -> Self {
+        Self::extract_light_bounded(
+            lane_id,
+            graph,
+            seeds,
+            max_hops,
+            max_nodes,
+            u64::MAX,
+            tick,
+            scratch,
+        )
     }
 
     /// Convenience wrapper allocating a fresh temporary scratch buffer.
