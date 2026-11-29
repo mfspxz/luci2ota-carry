@@ -1,23 +1,27 @@
 //! Portable, zero-dependency, dual-indexed weighted CSR graph (`WeightedCsr`).
 //!
 //! Stores both forward (out-edges) and reverse (in-edges) adjacency in flat
-//! contiguous arrays, plus per-vertex `node_kind: u16` (ontology / community
-//! class tag) and `node_weight: f32`. All synthetic graph builders use the
-//! crate's deterministic `splitmix64` [`Rng`].
+//! contiguous arrays, with every vertex's outgoing adjacency pre-sorted ONCE at
+//! build time by descending finite positive weight (tie-broken by ascending
+//! target vertex ID) so hot traversal paths never allocate or re-sort.
+//!
+//! Also caches `out_weight_sum: Vec<f32>` (O(1) weighted degree), `total_weight`,
+//! and a monotone `revision: u64` for graph-version cache invalidation.
 
 use crate::util::Rng;
 
 /// Compact weighted directed graph in dual CSR (forward + reverse).
 ///
-/// Memory footprint is `16 * N + 16 * E` bytes (~17.6 MB for 100k nodes and
-/// 1M directed edges), making it portable across servers, edge devices, and
-/// embedded targets.
+/// Outgoing neighbors per vertex are pre-sorted descending by `weight.total_cmp()`,
+/// then ascending by target vertex ID.
 #[derive(Clone, Debug)]
 pub struct WeightedCsr {
     n: u32,
+    revision: u64,
     out_offsets: Vec<u32>,
     out_targets: Vec<u32>,
     out_weights: Vec<f32>,
+    out_weight_sum: Vec<f64>,
     in_offsets: Vec<u32>,
     in_sources: Vec<u32>,
     in_weights: Vec<f32>,
@@ -29,12 +33,22 @@ pub struct WeightedCsr {
 impl WeightedCsr {
     /// Build a `WeightedCsr` from directed weighted edges `(src, dst, weight)`.
     ///
-    /// Preserves edge order per source vertex; out-of-range endpoints or
-    /// non-positive weights are rejected via assertion so downstream
-    /// probabilistic/shortest-path routines can rely on strictly positive
-    /// finite edge weights.
+    /// Out-of-range endpoints or non-positive/non-finite weights are rejected.
+    /// Outgoing adjacency per vertex is pre-sorted once by descending weight,
+    /// tie-broken by ascending destination ID.
     pub fn from_weighted_edges(
         n: u32,
+        edges: &[(u32, u32, f32)],
+        node_kind: Vec<u16>,
+        node_weight: Vec<f32>,
+    ) -> Self {
+        Self::from_weighted_edges_rev(n, 1, edges, node_kind, node_weight)
+    }
+
+    /// Build a `WeightedCsr` with an explicit graph `revision`.
+    pub fn from_weighted_edges_rev(
+        n: u32,
+        revision: u64,
         edges: &[(u32, u32, f32)],
         node_kind: Vec<u16>,
         node_weight: Vec<f32>,
@@ -45,7 +59,9 @@ impl WeightedCsr {
 
         let mut out_deg = vec![0u32; nu];
         let mut in_deg = vec![0u32; nu];
+        let mut out_weight_sum = vec![0.0f64; nu];
         let mut total_weight = 0.0f64;
+
         for &(s, t, w) in edges {
             assert!(s < n && t < n, "edge endpoint ({s}, {t}) out of range 0..{n}");
             assert!(
@@ -54,6 +70,7 @@ impl WeightedCsr {
             );
             out_deg[s as usize] += 1;
             in_deg[t as usize] += 1;
+            out_weight_sum[s as usize] += w as f64;
             total_weight += w as f64;
         }
 
@@ -84,11 +101,34 @@ impl WeightedCsr {
             in_cur[t as usize] += 1;
         }
 
+        // Pre-sort every vertex's outgoing adjacency ONCE by descending weight,
+        // tie-broken by ascending target ID, eliminating per-query sorting.
+        let mut tmp: Vec<(u32, f32)> = Vec::new();
+        for u in 0..nu {
+            let start = out_offsets[u] as usize;
+            let end = out_offsets[u + 1] as usize;
+            let len = end - start;
+            if len <= 1 {
+                continue;
+            }
+            tmp.clear();
+            for k in start..end {
+                tmp.push((out_targets[k], out_weights[k]));
+            }
+            tmp.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (offset, &(t, w)) in tmp.iter().enumerate() {
+                out_targets[start + offset] = t;
+                out_weights[start + offset] = w;
+            }
+        }
+
         WeightedCsr {
             n,
+            revision,
             out_offsets,
             out_targets,
             out_weights,
+            out_weight_sum,
             in_offsets,
             in_sources,
             in_weights,
@@ -114,6 +154,14 @@ impl WeightedCsr {
             }
         }
         Self::from_weighted_edges(n, &directed, node_kind, node_weight)
+    }
+
+    /// Return a shallow-cloned view bumped to a new `revision` (for version
+    /// invalidation tests without rebuilding adjacency).
+    pub fn with_revision(&self, revision: u64) -> Self {
+        let mut g = self.clone();
+        g.revision = revision;
+        g
     }
 
     /// Deterministic random directed graph with fixed out-degree `deg` and
@@ -144,11 +192,6 @@ impl WeightedCsr {
 
     /// Deterministic Stochastic Block Model (SBM) undirected graph with
     /// `num_communities` planted communities of equal size `community_size`.
-    ///
-    /// Each vertex connects to `intra_deg` random peers in its own community
-    /// (higher weight `[1.5, 3.0]`) and `inter_deg` cross-community bridge
-    /// peers (lower weight `[0.2, 0.8]`). Node `u`'s `node_kind` encodes its
-    /// community id `(u / community_size) as u16`.
     pub fn synth_sbm(
         num_communities: u32,
         community_size: u32,
@@ -198,6 +241,72 @@ impl WeightedCsr {
         Self::from_undirected_edges(n, &edges, node_kind, node_weight)
     }
 
+    /// Skewed hub-heavy power-law-like directed graph (RMAT/Zipf style):
+    /// 1% super-hub vertices absorb ~35% of destinations and emit high fan-out,
+    /// stress-testing degree skew and hub cache behavior.
+    pub fn synth_skewed_hubs(n: u32, avg_deg: u32, num_kinds: u16, seed: u64) -> Self {
+        assert!(n >= 16);
+        let mut rng = Rng::new(seed);
+        let kinds = num_kinds.max(1);
+        let hubs = (n / 100).max(4);
+        let mut node_kind = Vec::with_capacity(n as usize);
+        let mut node_weight = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            node_kind.push((i as u16) % kinds);
+            node_weight.push(if i < hubs { 3.0 } else { 1.0 });
+        }
+        let mut edges = Vec::with_capacity(n as usize * avg_deg as usize);
+        for u in 0..n {
+            let deg = if u < hubs {
+                (avg_deg * 8).min(n - 1)
+            } else if u % 5 == 0 {
+                // Deliberate low/zero-degree tail nodes
+                1
+            } else {
+                avg_deg
+            };
+            for _ in 0..deg {
+                let r = rng.next_u64();
+                let mut t = if r % 100 < 35 {
+                    (rng.next_u64() % hubs as u64) as u32
+                } else {
+                    (rng.next_u64() % n as u64) as u32
+                };
+                if t == u {
+                    t = (t + 1) % n;
+                }
+                let w = 0.25 + ((rng.next_u64() & 0xFFFF) as f32 / 65535.0) * 3.75;
+                edges.push((u, t, w));
+            }
+        }
+        Self::from_weighted_edges(n, &edges, node_kind, node_weight)
+    }
+
+    /// Disconnected multi-component graph with isolated nodes for edge-case testing.
+    pub fn synth_disconnected(components: u32, comp_size: u32, deg: u32, seed: u64) -> Self {
+        assert!(components >= 2 && comp_size >= 4);
+        let n = components * comp_size + 4; // +4 completely isolated vertices
+        let mut rng = Rng::new(seed);
+        let mut node_kind = vec![0u16; n as usize];
+        let node_weight = vec![1.0f32; n as usize];
+        let mut edges = Vec::new();
+        for c in 0..components {
+            let base = c * comp_size;
+            for offset in 0..comp_size {
+                let u = base + offset;
+                node_kind[u as usize] = c as u16;
+                for _ in 0..deg {
+                    let mut v = base + (rng.next_u64() % comp_size as u64) as u32;
+                    if v == u {
+                        v = base + ((offset + 1) % comp_size);
+                    }
+                    edges.push((u, v, 1.0));
+                }
+            }
+        }
+        Self::from_undirected_edges(n, &edges, node_kind, node_weight)
+    }
+
     /// Deterministic 2D clustered metric coordinates for TSP / spatial routing
     /// benchmarks (`splitmix64` seeded).
     pub fn synth_metric_points(n: usize, clusters: usize, seed: u64) -> Vec<(f64, f64)> {
@@ -225,8 +334,33 @@ impl WeightedCsr {
     }
 
     #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
     pub fn num_edges(&self) -> usize {
         self.out_targets.len()
+    }
+
+    #[inline]
+    pub fn out_offsets(&self) -> &[u32] {
+        &self.out_offsets
+    }
+
+    #[inline]
+    pub fn out_targets_all(&self) -> &[u32] {
+        &self.out_targets
+    }
+
+    #[inline]
+    pub fn in_offsets(&self) -> &[u32] {
+        &self.in_offsets
+    }
+
+    #[inline]
+    pub fn in_sources_all(&self) -> &[u32] {
+        &self.in_sources
     }
 
     #[inline]
@@ -275,10 +409,16 @@ impl WeightedCsr {
         self.node_weight[u as usize]
     }
 
-    /// Outgoing total edge weight sum (weighted degree) for vertex `u`.
+    /// Precomputed outgoing total edge weight sum in `O(1)` (`f64` exact).
     #[inline]
     pub fn out_weight_sum(&self, u: u32) -> f64 {
-        self.out_weights(u).iter().map(|&w| w as f64).sum()
+        self.out_weight_sum[u as usize]
+    }
+
+    /// Precomputed outgoing total edge weight sum as `f32` in `O(1)`.
+    #[inline]
+    pub fn out_weight_sum_f32(&self, u: u32) -> f32 {
+        self.out_weight_sum[u as usize] as f32
     }
 
     /// Total sum of all directed edge weights (graph volume) in `O(1)`.
@@ -292,6 +432,7 @@ impl WeightedCsr {
         self.out_offsets.len() * 4
             + self.out_targets.len() * 4
             + self.out_weights.len() * 4
+            + self.out_weight_sum.len() * 8
             + self.in_offsets.len() * 4
             + self.in_sources.len() * 4
             + self.in_weights.len() * 4

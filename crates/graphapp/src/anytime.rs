@@ -1,32 +1,30 @@
-//! Portable, deterministic anytime & truncated approximation algorithms.
-//!
-//! Every algorithm in this module:
-//! - Uses zero external dependencies (`std` only) and deterministic `splitmix64`
-//!   seeding (no OS randomness, no `HashMap` iteration order).
-//! - Accepts an explicit [`Budget`] (`max_steps`) so callers can truncate
-//!   computation cleanly at any cost ceiling ("hop off early") and still receive
-//!   a valid incumbent solution plus honest `truncated` metadata.
-//! - Emits a canonical SHA-256 `digest` inside [`AnytimeResult`] for replay
-//!   verification.
+//! Portable, deterministic anytime & truncated approximation algorithms
+//! optimized with generation-stamped scratch arrays, resumable sessions,
+//! honest multi-phase work accounting, and Active-Set PCG Local PageRank
+//! (SPEC-0005).
 //!
 //! Included algorithms:
-//! 1. [`anytime_tsp_2opt`] / [`anytime_tsp_multistart`] — Greedy Nearest-Neighbor
-//!    + monotone bounded-budget 2-Opt local refinement.
+//! 1. [`anytime_tsp_2opt`] / [`anytime_tsp_multistart`] / [`TspSession`] —
+//!    Greedy Nearest-Neighbor + resumable bounded 2-Opt refinement with explicit
+//!    `init_steps` vs `refine_steps` accounting.
 //! 2. [`beam_search_paths`] — Deterministic bounded-width, bounded-depth beam
 //!    search for weighted multi-hop path ranking.
-//! 3. [`local_push_ppr`] — Andersen–Chung–Lang (ACL) sublinear local-push
-//!    Personalized PageRank with exact mass conservation (`Σp + Σr == 1`) and
-//!    minimum-conductance sweep cut.
-//! 4. [`ucb1_rollout_rank`] — Deterministic UCB1 bandit allocator with explicit
+//! 3. [`local_push_ppr`] / [`local_push_ppr_with_scratch`] / [`PprSession`] —
+//!    Zero-`BTreeMap`, generation-stamped Andersen–Chung–Lang (ACL) sublinear
+//!    local push Personalized PageRank + conductance sweep cut.
+//! 4. [`local_push_ppr_active_set`] — Active-Set SDD / Jacobi-Preconditioned
+//!    Conjugate Gradient local PageRank (motivated by Cui–Wei–Yang,
+//!    arXiv:2609.12076) targeting `O(1/sqrt(alpha))` dependence for small `alpha`.
+//! 5. [`ucb1_rollout_rank`] — Deterministic UCB1 bandit allocator with explicit
 //!    `[lcb, mean, ucb]` confidence bounds.
-//! 5. [`LandmarkIndex`] + [`anytime_landmark_astar`] — ALT (A*, Landmarks,
-//!    Triangle Inequality) distance oracle and weighted anytime A*.
+//! 6. [`LandmarkIndex`] / [`anytime_landmark_astar`] / [`anytime_landmark_astar_with_scratch`] —
+//!    ALT triangle-inequality oracle and generation-stamped weighted anytime A*.
 
 use crate::csr::WeightedCsr;
 use crate::sha256::sha256;
 use crate::util::{splitmix64, Rng};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::BinaryHeap;
 
 /// Deterministic work budget controlling early truncation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,36 +38,47 @@ impl Budget {
     }
 }
 
+/// Separate work accounting across algorithm phases (SPEC-0005).
+/// Ensures a zero refinement budget never reports zero total computation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkAccounting {
+    pub init_steps: u64,
+    pub refine_steps: u64,
+    pub verify_steps: u64,
+}
+
+impl WorkAccounting {
+    #[inline]
+    pub fn total_steps(&self) -> u64 {
+        self.init_steps + self.refine_steps + self.verify_steps
+    }
+}
+
 /// Uniform envelope returned by every anytime algorithm.
 #[derive(Clone, Debug)]
 pub struct AnytimeResult<T> {
     pub value: T,
-    /// Primary objective score (lower is better for TSP/A*/conductance;
-    /// higher is better for Beam Search / UCB1).
     pub score: f64,
-    /// Exact work units consumed (guaranteed `<= budget.max_steps`).
+    /// Refinement/main-loop work units consumed (guaranteed `<= budget.max_steps`).
     pub steps_used: u64,
-    /// `true` iff execution halted because `Budget` was exhausted before
-    /// natural convergence.
+    /// Full phase-separated accounting (`init_steps + refine_steps + verify_steps`).
+    pub work: WorkAccounting,
+    /// `true` iff execution halted because `Budget` was exhausted before convergence.
     pub truncated: bool,
     /// Canonical SHA-256 digest of the deterministic output.
     pub digest: [u8; 32],
 }
 
 // =========================================================================
-// 1. Anytime Greedy Nearest-Neighbor + Bounded 2-Opt TSP
+// 1. Anytime Greedy Nearest-Neighbor + Resumable Bounded 2-Opt TSP
 // =========================================================================
 
-/// Solution returned by [`anytime_tsp_2opt`] and [`anytime_tsp_multistart`].
+/// Solution returned by [`anytime_tsp_2opt`], [`anytime_tsp_multistart`], and [`TspSession`].
 #[derive(Clone, Debug)]
 pub struct TspSolution {
-    /// Permutation of `0..n` representing the Hamiltonian cycle.
     pub tour: Vec<usize>,
-    /// Tour length right after the initial Greedy Nearest-Neighbor pass.
     pub greedy_cost: f64,
-    /// Tour length after bounded 2-Opt refinement (`<= greedy_cost`).
     pub final_cost: f64,
-    /// Number of improving 2-Opt swaps applied.
     pub swaps_applied: u64,
 }
 
@@ -93,116 +102,165 @@ pub fn tour_cost(coords: &[(f64, f64)], tour: &[usize]) -> f64 {
     sum
 }
 
+/// Resumable Greedy + 2-Opt TSP session retaining intermediate tour state
+/// across repeated `advance(Budget)` calls without redoing Greedy NN.
+#[derive(Clone, Debug)]
+pub struct TspSession {
+    coords: Vec<(f64, f64)>,
+    tour: Vec<usize>,
+    greedy_cost: f64,
+    swaps_applied: u64,
+    init_steps: u64,
+    refine_steps: u64,
+    converged: bool,
+    cur_i: usize,
+    cur_j: usize,
+    improved_in_pass: bool,
+}
+
+impl TspSession {
+    /// Initialize with Phase-1 Greedy Nearest-Neighbor (explicitly counted in `init_steps`).
+    pub fn new(coords: &[(f64, f64)], start: usize) -> Self {
+        let n = coords.len();
+        if n == 0 {
+            return TspSession {
+                coords: Vec::new(),
+                tour: Vec::new(),
+                greedy_cost: 0.0,
+                swaps_applied: 0,
+                init_steps: 0,
+                refine_steps: 0,
+                converged: true,
+                cur_i: 0,
+                cur_j: 2,
+                improved_in_pass: false,
+            };
+        }
+
+        let start = start % n;
+        let mut visited = vec![false; n];
+        let mut tour = Vec::with_capacity(n);
+        let mut cur = start;
+        visited[cur] = true;
+        tour.push(cur);
+        let mut init_steps = 0u64;
+
+        for _ in 1..n {
+            let mut best_next = usize::MAX;
+            let mut best_dist = f64::INFINITY;
+            let p_cur = coords[cur];
+            for cand in 0..n {
+                if !visited[cand] {
+                    init_steps += 1;
+                    let d = euclid(p_cur, coords[cand]);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_next = cand;
+                    }
+                }
+            }
+            visited[best_next] = true;
+            tour.push(best_next);
+            cur = best_next;
+        }
+
+        let greedy_cost = tour_cost(coords, &tour);
+        TspSession {
+            coords: coords.to_vec(),
+            tour,
+            greedy_cost,
+            swaps_applied: 0,
+            init_steps,
+            refine_steps: 0,
+            converged: n < 4,
+            cur_i: 0,
+            cur_j: 2,
+            improved_in_pass: false,
+        }
+    }
+
+    /// Spend up to `budget.max_steps` 2-Opt pair checks resuming from the exact
+    /// cursor where the previous `advance` stopped.
+    pub fn advance(&mut self, budget: Budget) -> u64 {
+        let n = self.tour.len();
+        if self.converged || n < 4 || budget.max_steps == 0 {
+            return 0;
+        }
+        let mut spent = 0u64;
+        while spent < budget.max_steps {
+            if self.cur_i >= n - 2 {
+                if !self.improved_in_pass {
+                    self.converged = true;
+                    break;
+                }
+                self.cur_i = 0;
+                self.cur_j = 2;
+                self.improved_in_pass = false;
+            }
+            let i = self.cur_i;
+            let j_end = if i == 0 { n - 1 } else { n };
+            if self.cur_j >= j_end {
+                self.cur_i += 1;
+                self.cur_j = self.cur_i + 2;
+                continue;
+            }
+            let j = self.cur_j;
+            self.cur_j += 1;
+            spent += 1;
+            self.refine_steps += 1;
+
+            let a = self.coords[self.tour[i]];
+            let b = self.coords[self.tour[i + 1]];
+            let c = self.coords[self.tour[j]];
+            let d = self.coords[self.tour[(j + 1) % n]];
+            let cur_len = euclid(a, b) + euclid(c, d);
+            let new_len = euclid(a, c) + euclid(b, d);
+            if new_len + 1e-12 < cur_len {
+                self.tour[i + 1..=j].reverse();
+                self.swaps_applied += 1;
+                self.improved_in_pass = true;
+                self.cur_i += 1;
+                self.cur_j = self.cur_i + 2;
+            }
+        }
+        spent
+    }
+
+    pub fn snapshot(&self) -> AnytimeResult<TspSolution> {
+        let final_cost = tour_cost(&self.coords, &self.tour);
+        let digest = digest_tsp(&self.tour, final_cost);
+        AnytimeResult {
+            value: TspSolution {
+                tour: self.tour.clone(),
+                greedy_cost: self.greedy_cost,
+                final_cost,
+                swaps_applied: self.swaps_applied,
+            },
+            score: final_cost,
+            steps_used: self.refine_steps,
+            work: WorkAccounting {
+                init_steps: self.init_steps,
+                refine_steps: self.refine_steps,
+                verify_steps: self.tour.len() as u64,
+            },
+            truncated: !self.converged,
+            digest,
+        }
+    }
+}
+
 /// Phase 1 Greedy Nearest-Neighbor + Phase 2 bounded-budget 2-Opt refinement.
-///
-/// Always returns a valid tour over all `n` coordinates. Setting
-/// `Budget::steps(0)` returns the pure Greedy Nearest-Neighbor tour with zero
-/// 2-Opt steps; increasing `budget.max_steps` monotonically improves (or
-/// preserves) `final_cost`.
 pub fn anytime_tsp_2opt(
     coords: &[(f64, f64)],
     start: usize,
     budget: Budget,
 ) -> AnytimeResult<TspSolution> {
-    let n = coords.len();
-    if n == 0 {
-        let digest = sha256(b"graphapp-tsp-empty");
-        return AnytimeResult {
-            value: TspSolution {
-                tour: Vec::new(),
-                greedy_cost: 0.0,
-                final_cost: 0.0,
-                swaps_applied: 0,
-            },
-            score: 0.0,
-            steps_used: 0,
-            truncated: false,
-            digest,
-        };
-    }
-
-    let start = start % n;
-    let mut visited = vec![false; n];
-    let mut tour = Vec::with_capacity(n);
-    let mut cur = start;
-    visited[cur] = true;
-    tour.push(cur);
-
-    for _ in 1..n {
-        let mut best_next = usize::MAX;
-        let mut best_dist = f64::INFINITY;
-        let p_cur = coords[cur];
-        for cand in 0..n {
-            if !visited[cand] {
-                let d = euclid(p_cur, coords[cand]);
-                if d < best_dist {
-                    best_dist = d;
-                    best_next = cand;
-                }
-            }
-        }
-        visited[best_next] = true;
-        tour.push(best_next);
-        cur = best_next;
-    }
-
-    let greedy_cost = tour_cost(coords, &tour);
-    let mut steps_used = 0u64;
-    let mut swaps_applied = 0u64;
-    let mut truncated = false;
-
-    if n >= 4 && budget.max_steps > 0 {
-        'outer: loop {
-            let mut improved = false;
-            for i in 0..(n - 2) {
-                let a = coords[tour[i]];
-                let b = coords[tour[i + 1]];
-                let ab = euclid(a, b);
-                let j_end = if i == 0 { n - 1 } else { n };
-                for j in (i + 2)..j_end {
-                    if steps_used >= budget.max_steps {
-                        truncated = true;
-                        break 'outer;
-                    }
-                    steps_used += 1;
-                    let c = coords[tour[j]];
-                    let d = coords[tour[(j + 1) % n]];
-                    let cur_len = ab + euclid(c, d);
-                    let new_len = euclid(a, c) + euclid(b, d);
-                    if new_len + 1e-12 < cur_len {
-                        tour[i + 1..=j].reverse();
-                        swaps_applied += 1;
-                        improved = true;
-                        break;
-                    }
-                }
-            }
-            if !improved {
-                break;
-            }
-        }
-    } else if n >= 4 {
-        truncated = true;
-    }
-
-    let final_cost = tour_cost(coords, &tour);
-    let digest = digest_tsp(&tour, final_cost);
-    AnytimeResult {
-        value: TspSolution {
-            tour,
-            greedy_cost,
-            final_cost,
-            swaps_applied,
-        },
-        score: final_cost,
-        steps_used,
-        truncated,
-        digest,
-    }
+    let mut sess = TspSession::new(coords, start);
+    sess.advance(budget);
+    sess.snapshot()
 }
 
-/// Multi-start anytime TSP: runs `starts` seeded Greedy+2-Opt restarts sharing
-/// `budget.max_steps` evenly and returns the best tour found.
+/// Multi-start anytime TSP sharing `budget.max_steps` evenly across `starts`.
 pub fn anytime_tsp_multistart(
     coords: &[(f64, f64)],
     starts: usize,
@@ -233,6 +291,7 @@ pub fn anytime_tsp_multistart(
 
     let mut best: Option<TspSolution> = None;
     let mut total_steps = 0u64;
+    let mut total_work = WorkAccounting::default();
     let mut any_truncated = false;
 
     for s in chosen_starts {
@@ -244,6 +303,9 @@ pub fn anytime_tsp_multistart(
         };
         let res = anytime_tsp_2opt(coords, s, Budget::steps(per_start + extra));
         total_steps += res.steps_used;
+        total_work.init_steps += res.work.init_steps;
+        total_work.refine_steps += res.work.refine_steps;
+        total_work.verify_steps += res.work.verify_steps;
         any_truncated |= res.truncated;
         if best
             .as_ref()
@@ -260,6 +322,7 @@ pub fn anytime_tsp_multistart(
         value: best,
         score,
         steps_used: total_steps,
+        work: total_work,
         truncated: any_truncated,
         digest,
     }
@@ -279,13 +342,11 @@ fn digest_tsp(tour: &[usize], cost: f64) -> [u8; 32] {
 // 2. Deterministic Truncated Beam Search for Multi-Hop Paths
 // =========================================================================
 
-/// Configuration for [`beam_search_paths`].
 #[derive(Clone, Copy, Debug)]
 pub struct BeamConfig {
     pub beam_width: usize,
     pub max_depth: u8,
     pub top_k: usize,
-    /// Multiplicative discount per hop (`0 < length_penalty <= 1.0`).
     pub length_penalty: f64,
     pub budget: Budget,
 }
@@ -302,7 +363,6 @@ impl Default for BeamConfig {
     }
 }
 
-/// One ranked simple path returned by [`beam_search_paths`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct RankedPath {
     pub nodes: Vec<u32>,
@@ -310,12 +370,6 @@ pub struct RankedPath {
     pub score: f64,
 }
 
-/// Deterministic bounded-width beam search over `graph` starting from `seeds`.
-///
-/// `edge_scorer(graph, src, dst, edge_weight, depth)` returns the additive step
-/// utility for traversing `(src -> dst)` at `depth` (1-indexed). Simple-path
-/// constraint prevents cycles; ties break deterministically by canonical path
-/// vertex sequence.
 pub fn beam_search_paths<F>(
     graph: &WeightedCsr,
     seeds: &[u32],
@@ -332,6 +386,7 @@ where
     let mut clean_seeds: Vec<u32> = seeds.iter().copied().filter(|&s| s < n).collect();
     clean_seeds.sort_unstable();
     clean_seeds.dedup();
+    let init_steps = clean_seeds.len() as u64;
 
     let mut beam: Vec<RankedPath> = clean_seeds
         .into_iter()
@@ -351,7 +406,7 @@ where
             break;
         }
         let discount = config.length_penalty.powi((depth - 1) as i32);
-        let mut next_candidates: Vec<RankedPath> = Vec::new();
+        let mut next_candidates: Vec<RankedPath> = Vec::with_capacity(beam.len() * 8);
 
         'expand: for state in &beam {
             let u = *state.nodes.last().unwrap();
@@ -409,6 +464,11 @@ where
         value: completed,
         score: best_score,
         steps_used,
+        work: WorkAccounting {
+            init_steps,
+            refine_steps: steps_used,
+            verify_steps: 0,
+        },
         truncated,
         digest,
     }
@@ -423,94 +483,133 @@ fn sort_paths_desc(paths: &mut [RankedPath]) {
 }
 
 // =========================================================================
-// 3. Andersen–Chung–Lang (ACL) Sublinear Local Push PPR + Sweep Cut
+// 3. Zero-BTreeMap Generation-Stamped ACL Local Push PPR + Active-Set PCG
 // =========================================================================
 
-/// Output of [`local_push_ppr`].
-#[derive(Clone, Debug)]
-pub struct LocalPprResult {
-    /// Sparse Personalized PageRank vector `(node_id, p_score)` sorted
-    /// descending by `p_score`.
-    pub ranked_nodes: Vec<(u32, f64)>,
-    /// Minimum-conductance prefix cluster found by degree-normalized sweep cut.
-    pub sweep_cluster: Vec<u32>,
-    /// Conductance `cut(S) / min(vol(S), vol(G) - vol(S))` of `sweep_cluster`.
-    pub sweep_conductance: f64,
-    /// Total mass banked in `p` (`Σ p[u]`).
-    pub probability_mass: f64,
-    /// Total unpushed residual mass (`Σ r[u]`). Invariant: `p + r == 1.0`.
-    pub residual_mass: f64,
-    /// Distinct vertices touched (sublinear in `N`).
-    pub touched_nodes: usize,
+/// Reusable generation-stamped scratch arrays for [`local_push_ppr_with_scratch`].
+/// Eliminates all `BTreeMap` lookups and per-query heap allocations (`O(1)` reset).
+#[derive(Clone, Debug, Default)]
+pub struct PprScratch {
+    seen_gen: Vec<u32>,
+    in_queue_gen: Vec<u32>,
+    in_set_gen: Vec<u32>,
+    p: Vec<f64>,
+    r: Vec<f64>,
+    queue: Vec<u32>,
+    touched: Vec<u32>,
+    cur_gen: u32,
 }
 
-/// Sublinear Andersen–Chung–Lang local push Personalized PageRank around `seeds`,
-/// followed by a minimum-conductance sweep cut.
+impl PprScratch {
+    pub fn with_capacity(n: usize) -> Self {
+        PprScratch {
+            seen_gen: vec![0; n],
+            in_queue_gen: vec![0; n],
+            in_set_gen: vec![0; n],
+            p: vec![0.0; n],
+            r: vec![0.0; n],
+            queue: Vec::with_capacity(1024),
+            touched: Vec::with_capacity(1024),
+            cur_gen: 0,
+        }
+    }
+
+    #[inline]
+    fn prepare(&mut self, n: usize) -> u32 {
+        if self.seen_gen.len() < n {
+            self.seen_gen.resize(n, 0);
+            self.in_queue_gen.resize(n, 0);
+            self.in_set_gen.resize(n, 0);
+            self.p.resize(n, 0.0);
+            self.r.resize(n, 0.0);
+        }
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.seen_gen.fill(0);
+            self.in_queue_gen.fill(0);
+            self.in_set_gen.fill(0);
+            self.cur_gen = 1;
+        }
+        self.queue.clear();
+        self.touched.clear();
+        self.cur_gen
+    }
+
+    #[inline]
+    fn touch(&mut self, u: u32, gen: u32) {
+        let ui = u as usize;
+        if self.seen_gen[ui] != gen {
+            self.seen_gen[ui] = gen;
+            self.p[ui] = 0.0;
+            self.r[ui] = 0.0;
+            self.touched.push(u);
+        }
+    }
+}
+
+/// Output of [`local_push_ppr`] and [`local_push_ppr_active_set`].
+#[derive(Clone, Debug)]
+pub struct LocalPprResult {
+    pub ranked_nodes: Vec<(u32, f64)>,
+    pub sweep_cluster: Vec<u32>,
+    pub sweep_conductance: f64,
+    pub probability_mass: f64,
+    pub residual_mass: f64,
+    pub touched_nodes: usize,
+    pub edge_visits: u64,
+}
+
+/// Zero-`BTreeMap` generation-stamped ACL local push Personalized PageRank
+/// using caller-provided [`PprScratch`] (target: `50–250 µs` on 50k–100k nodes).
 ///
-/// Work depends only on `O(1 / (alpha * epsilon))` (or `budget.max_steps`),
-/// **independent of total graph size `N`**. Probability mass conservation
-/// `probability_mass + residual_mass == 1.0` holds at every step, even on
-/// truncated runs and graphs with dangling vertices.
-pub fn local_push_ppr(
+/// Exact mass conservation `probability_mass + residual_mass == 1.0` holds at
+/// every step, even on truncated runs and graphs with dangling vertices.
+pub fn local_push_ppr_with_scratch(
     graph: &WeightedCsr,
     seeds: &[u32],
     alpha: f64,
     epsilon: f64,
     budget: Budget,
+    scratch: &mut PprScratch,
 ) -> AnytimeResult<LocalPprResult> {
     assert!(alpha > 0.0 && alpha < 1.0, "alpha must be in (0, 1)");
     assert!(epsilon > 0.0, "epsilon must be > 0");
 
     let n = graph.num_nodes();
+    let gen = scratch.prepare(n as usize);
+
     let mut clean_seeds: Vec<u32> = seeds.iter().copied().filter(|&s| s < n).collect();
     clean_seeds.sort_unstable();
     clean_seeds.dedup();
 
     if clean_seeds.is_empty() {
-        let digest = sha256(b"graphapp-ppr-empty");
-        return AnytimeResult {
-            value: LocalPprResult {
-                ranked_nodes: Vec::new(),
-                sweep_cluster: Vec::new(),
-                sweep_conductance: 1.0,
-                probability_mass: 0.0,
-                residual_mass: 0.0,
-                touched_nodes: 0,
-            },
-            score: 1.0,
-            steps_used: 0,
-            truncated: false,
-            digest,
-        };
+        return empty_ppr();
     }
-
-    let mut p: BTreeMap<u32, f64> = BTreeMap::new();
-    let mut r: BTreeMap<u32, f64> = BTreeMap::new();
-    let mut queue: VecDeque<u32> = VecDeque::new();
-    let mut in_queue: BTreeMap<u32, bool> = BTreeMap::new();
-    let mut deg_cache: BTreeMap<u32, f64> = BTreeMap::new();
-
-    let get_deg = |u: u32, cache: &mut BTreeMap<u32, f64>| -> f64 {
-        *cache.entry(u).or_insert_with(|| graph.out_weight_sum(u))
-    };
 
     let init_mass = 1.0 / clean_seeds.len() as f64;
     for &s in &clean_seeds {
-        r.insert(s, init_mass);
-        let d = get_deg(s, &mut deg_cache).max(1.0);
+        scratch.touch(s, gen);
+        scratch.r[s as usize] = init_mass;
+        let d = graph.out_weight_sum(s).max(1.0);
         if init_mass / d >= epsilon {
-            queue.push_back(s);
-            in_queue.insert(s, true);
+            scratch.queue.push(s);
+            scratch.in_queue_gen[s as usize] = gen;
         }
     }
 
+    let mut q_head = 0usize;
     let mut steps_used = 0u64;
+    let mut edge_visits = 0u64;
     let mut truncated = false;
 
-    while let Some(u) = queue.pop_front() {
-        in_queue.insert(u, false);
-        let ru = *r.get(&u).unwrap_or(&0.0);
-        let deg_w = get_deg(u, &mut deg_cache);
+    while q_head < scratch.queue.len() {
+        let u = scratch.queue[q_head];
+        q_head += 1;
+        let ui = u as usize;
+        scratch.in_queue_gen[ui] = 0;
+
+        let ru = scratch.r[ui];
+        let deg_w = graph.out_weight_sum(u);
         let denom = deg_w.max(1.0);
         if ru / denom < epsilon {
             continue;
@@ -522,84 +621,458 @@ pub fn local_push_ppr(
         steps_used += 1;
 
         if deg_w == 0.0 {
-            // Dangling node: bank full residual into p[u] to conserve total mass = 1.0.
-            *p.entry(u).or_insert(0.0) += ru;
-            r.insert(u, 0.0);
+            scratch.p[ui] += ru;
+            scratch.r[ui] = 0.0;
             continue;
         }
 
-        *p.entry(u).or_insert(0.0) += alpha * ru;
-        r.insert(u, 0.0);
-        let push_mass = (1.0 - alpha) * ru;
+        scratch.p[ui] += alpha * ru;
+        scratch.r[ui] = 0.0;
+        let push_over_deg = (1.0 - alpha) * ru / deg_w;
 
         let targets = graph.out_targets(u);
         let weights = graph.out_weights(u);
+        edge_visits += targets.len() as u64;
         for (&v, &w) in targets.iter().zip(weights.iter()) {
-            let add = push_mass * (w as f64 / deg_w);
-            let rv = r.entry(v).or_insert(0.0);
-            *rv += add;
-            let dv = get_deg(v, &mut deg_cache).max(1.0);
-            if *rv / dv >= epsilon && !*in_queue.get(&v).unwrap_or(&false) {
-                queue.push_back(v);
-                in_queue.insert(v, true);
+            let vi = v as usize;
+            if scratch.seen_gen[vi] != gen {
+                scratch.seen_gen[vi] = gen;
+                scratch.p[vi] = 0.0;
+                scratch.r[vi] = 0.0;
+                scratch.touched.push(v);
+            }
+            let rv = scratch.r[vi] + push_over_deg * (w as f64);
+            scratch.r[vi] = rv;
+            let dv = graph.out_weight_sum(v).max(1.0);
+            if rv / dv >= epsilon && scratch.in_queue_gen[vi] != gen {
+                scratch.queue.push(v);
+                scratch.in_queue_gen[vi] = gen;
             }
         }
     }
 
-    let probability_mass: f64 = p.values().sum();
-    let residual_mass: f64 = r.values().sum();
-    let touched_nodes = {
-        let mut keys: Vec<u32> = p.keys().chain(r.keys()).copied().collect();
-        keys.sort_unstable();
-        keys.dedup();
-        keys.len()
-    };
+    finalize_ppr_from_scratch(
+        graph,
+        scratch,
+        gen,
+        clean_seeds.len() as u64,
+        steps_used,
+        edge_visits,
+        truncated,
+    )
+}
 
-    // Build ranked node list sorted descending by raw p[u].
-    let mut ranked_nodes: Vec<(u32, f64)> = p
-        .iter()
-        .filter(|(_, &val)| val > 0.0)
-        .map(|(&u, &val)| (u, val))
-        .collect();
+/// Convenience wrapper allocating a one-shot [`PprScratch`].
+pub fn local_push_ppr(
+    graph: &WeightedCsr,
+    seeds: &[u32],
+    alpha: f64,
+    epsilon: f64,
+    budget: Budget,
+) -> AnytimeResult<LocalPprResult> {
+    let mut scratch = PprScratch::with_capacity(graph.num_nodes() as usize);
+    local_push_ppr_with_scratch(graph, seeds, alpha, epsilon, budget, &mut scratch)
+}
+
+/// Resumable ACL Local Push session retaining `PprScratch` state across calls
+/// to [`PprSession::advance`].
+#[derive(Clone, Debug)]
+pub struct PprSession {
+    scratch: PprScratch,
+    gen: u32,
+    alpha: f64,
+    epsilon: f64,
+    q_head: usize,
+    init_steps: u64,
+    steps_used: u64,
+    edge_visits: u64,
+    converged: bool,
+}
+
+impl PprSession {
+    pub fn new(graph: &WeightedCsr, seeds: &[u32], alpha: f64, epsilon: f64) -> Self {
+        let mut scratch = PprScratch::with_capacity(graph.num_nodes() as usize);
+        let gen = scratch.prepare(graph.num_nodes() as usize);
+        let n = graph.num_nodes();
+        let mut clean_seeds: Vec<u32> = seeds.iter().copied().filter(|&s| s < n).collect();
+        clean_seeds.sort_unstable();
+        clean_seeds.dedup();
+        if !clean_seeds.is_empty() {
+            let init_mass = 1.0 / clean_seeds.len() as f64;
+            for &s in &clean_seeds {
+                scratch.touch(s, gen);
+                scratch.r[s as usize] = init_mass;
+                let d = graph.out_weight_sum(s).max(1.0);
+                if init_mass / d >= epsilon {
+                    scratch.queue.push(s);
+                    scratch.in_queue_gen[s as usize] = gen;
+                }
+            }
+        }
+        let converged = scratch.queue.is_empty();
+        PprSession {
+            scratch,
+            gen,
+            alpha,
+            epsilon,
+            q_head: 0,
+            init_steps: clean_seeds.len() as u64,
+            steps_used: 0,
+            edge_visits: 0,
+            converged,
+        }
+    }
+
+    pub fn advance(&mut self, graph: &WeightedCsr, budget: Budget) -> u64 {
+        let mut spent = 0u64;
+        while self.q_head < self.scratch.queue.len() {
+            let u = self.scratch.queue[self.q_head];
+            let ui = u as usize;
+            let ru = self.scratch.r[ui];
+            let deg_w = graph.out_weight_sum(u);
+            let denom = deg_w.max(1.0);
+            if ru / denom < self.epsilon {
+                self.q_head += 1;
+                self.scratch.in_queue_gen[ui] = 0;
+                continue;
+            }
+            if spent >= budget.max_steps {
+                return spent;
+            }
+            self.q_head += 1;
+            self.scratch.in_queue_gen[ui] = 0;
+            spent += 1;
+            self.steps_used += 1;
+
+            if deg_w == 0.0 {
+                self.scratch.p[ui] += ru;
+                self.scratch.r[ui] = 0.0;
+                continue;
+            }
+            self.scratch.p[ui] += self.alpha * ru;
+            self.scratch.r[ui] = 0.0;
+            let push_over_deg = (1.0 - self.alpha) * ru / deg_w;
+            let targets = graph.out_targets(u);
+            let weights = graph.out_weights(u);
+            self.edge_visits += targets.len() as u64;
+            for (&v, &w) in targets.iter().zip(weights.iter()) {
+                let vi = v as usize;
+                if self.scratch.seen_gen[vi] != self.gen {
+                    self.scratch.seen_gen[vi] = self.gen;
+                    self.scratch.p[vi] = 0.0;
+                    self.scratch.r[vi] = 0.0;
+                    self.scratch.touched.push(v);
+                }
+                let rv = self.scratch.r[vi] + push_over_deg * (w as f64);
+                self.scratch.r[vi] = rv;
+                let dv = graph.out_weight_sum(v).max(1.0);
+                if rv / dv >= self.epsilon && self.scratch.in_queue_gen[vi] != self.gen {
+                    self.scratch.queue.push(v);
+                    self.scratch.in_queue_gen[vi] = self.gen;
+                }
+            }
+        }
+        self.converged = true;
+        spent
+    }
+
+    pub fn snapshot(&mut self, graph: &WeightedCsr) -> AnytimeResult<LocalPprResult> {
+        finalize_ppr_from_scratch(
+            graph,
+            &mut self.scratch,
+            self.gen,
+            self.init_steps,
+            self.steps_used,
+            self.edge_visits,
+            !self.converged,
+        )
+    }
+}
+
+/// Active-Set SDD / Jacobi-Preconditioned Conjugate Gradient Local PageRank
+/// (motivated by Cui–Wei–Yang, arXiv:2609.12076, for symmetric/undirected
+/// nonnegative weighted graphs).
+///
+/// Instead of bouncing `O(1/alpha)` single-node pushes inside the active set `S`,
+/// solves the strictly SPD restricted SDD linear system
+/// `(D_SS - (1 - alpha) W_SS) x_S = s_S` via Jacobi-preconditioned Conjugate
+/// Gradient (`O(1/sqrt(alpha))` inner matvecs), computes exact boundary
+/// residuals `r[v] = (1 - alpha) * sum_{u in S} W_uv * x_u`, expands `S` with
+/// boundary nodes where `r[v] / deg(v) >= epsilon`, and warm-starts the next
+/// solve. Preserves exact `p[u] = alpha * D_uu * x_u` and `sum(p) + sum(r) ≈ 1.0`.
+pub fn local_push_ppr_active_set(
+    graph: &WeightedCsr,
+    seeds: &[u32],
+    alpha: f64,
+    epsilon: f64,
+    budget: Budget,
+    scratch: &mut PprScratch,
+) -> AnytimeResult<LocalPprResult> {
+    assert!(alpha > 0.0 && alpha < 1.0, "alpha must be in (0, 1)");
+    assert!(epsilon > 0.0, "epsilon must be > 0");
+
+    let n = graph.num_nodes();
+    let gen = scratch.prepare(n as usize);
+    let mut clean_seeds: Vec<u32> = seeds.iter().copied().filter(|&s| s < n).collect();
+    clean_seeds.sort_unstable();
+    clean_seeds.dedup();
+    if clean_seeds.is_empty() {
+        return empty_ppr();
+    }
+
+    // Active set `active` + O(1) membership via `scratch.in_queue_gen[u] == gen`
+    // and local index stored in `scratch.p[u]` temporarily? Better: separate tiny local_idx vec.
+    let mut active: Vec<u32> = Vec::with_capacity(256);
+    let mut x_s: Vec<f64> = Vec::with_capacity(256);
+    let mut b_s: Vec<f64> = Vec::with_capacity(256);
+    let mut d_s: Vec<f64> = Vec::with_capacity(256);
+    let mut local_map: Vec<u32> = vec![u32::MAX; n as usize];
+
+    let init_mass = 1.0 / clean_seeds.len() as f64;
+    for &s in &clean_seeds {
+        local_map[s as usize] = active.len() as u32;
+        active.push(s);
+        x_s.push(0.0);
+        b_s.push(init_mass);
+        d_s.push(graph.out_weight_sum(s).max(1.0));
+        scratch.touch(s, gen);
+    }
+
+    let one_m_a = 1.0 - alpha;
+    let mut steps_used = 0u64;
+    let mut edge_visits = 0u64;
+    let mut truncated = false;
+
+    // Reusable PCG buffers.
+    let mut r_cg: Vec<f64> = Vec::new();
+    let mut z_cg: Vec<f64> = Vec::new();
+    let mut p_cg: Vec<f64> = Vec::new();
+    let mut ap_cg: Vec<f64> = Vec::new();
+    let mut boundary_list: Vec<u32> = Vec::new();
+
+    // Active-set expansion loop (outer iterations bounded in O(1/sqrt(alpha)) in theory).
+    let max_cg_per_solve = ((3.0 / alpha.sqrt()).ceil() as usize).clamp(8, 128);
+    let cg_tol_sq = (0.05 * alpha * epsilon).powi(2).max(1e-22);
+
+    'outer: loop {
+        let m = active.len();
+        r_cg.resize(m, 0.0);
+        z_cg.resize(m, 0.0);
+        p_cg.resize(m, 0.0);
+        ap_cg.resize(m, 0.0);
+
+        // Compute initial residual r_cg = b_s - M_SS * x_s.
+        for i in 0..m {
+            let u = active[i];
+            let mut mx = d_s[i] * x_s[i];
+            let targets = graph.out_targets(u);
+            let weights = graph.out_weights(u);
+            edge_visits += targets.len() as u64;
+            for (&v, &w) in targets.iter().zip(weights.iter()) {
+                let lv = local_map[v as usize];
+                if lv != u32::MAX {
+                    mx -= one_m_a * (w as f64) * x_s[lv as usize];
+                }
+            }
+            r_cg[i] = b_s[i] - mx;
+            z_cg[i] = r_cg[i] / d_s[i];
+            p_cg[i] = z_cg[i];
+        }
+
+        let mut rz_old: f64 = r_cg.iter().zip(&z_cg).map(|(&a, &b)| a * b).sum();
+        for _cg_iter in 0..max_cg_per_solve {
+            let r_norm_sq: f64 = r_cg.iter().map(|&v| v * v).sum();
+            if r_norm_sq <= cg_tol_sq || rz_old <= 1e-30 {
+                break;
+            }
+            if steps_used >= budget.max_steps {
+                truncated = true;
+                break 'outer;
+            }
+            steps_used += 1;
+
+            // ap_cg = M_SS * p_cg
+            let mut pap = 0.0f64;
+            for i in 0..m {
+                let u = active[i];
+                let mut val = d_s[i] * p_cg[i];
+                let targets = graph.out_targets(u);
+                let weights = graph.out_weights(u);
+                edge_visits += targets.len() as u64;
+                for (&v, &w) in targets.iter().zip(weights.iter()) {
+                    let lv = local_map[v as usize];
+                    if lv != u32::MAX {
+                        val -= one_m_a * (w as f64) * p_cg[lv as usize];
+                    }
+                }
+                ap_cg[i] = val;
+                pap += p_cg[i] * val;
+            }
+            if pap <= 1e-30 {
+                break;
+            }
+            let step = rz_old / pap;
+            let mut rz_new = 0.0f64;
+            for i in 0..m {
+                x_s[i] = (x_s[i] + step * p_cg[i]).max(0.0);
+                r_cg[i] -= step * ap_cg[i];
+                z_cg[i] = r_cg[i] / d_s[i];
+                rz_new += r_cg[i] * z_cg[i];
+            }
+            let beta = rz_new / rz_old;
+            for i in 0..m {
+                p_cg[i] = z_cg[i] + beta * p_cg[i];
+            }
+            rz_old = rz_new;
+        }
+
+        // Compute boundary residuals r[v] for v in ∂S and check expansion criterion.
+        boundary_list.clear();
+        for i in 0..m {
+            let u = active[i];
+            let xu = x_s[i];
+            if xu == 0.0 {
+                continue;
+            }
+            let targets = graph.out_targets(u);
+            let weights = graph.out_weights(u);
+            edge_visits += targets.len() as u64;
+            for (&v, &w) in targets.iter().zip(weights.iter()) {
+                if local_map[v as usize] == u32::MAX {
+                    let vi = v as usize;
+                    if scratch.seen_gen[vi] != gen {
+                        scratch.seen_gen[vi] = gen;
+                        scratch.p[vi] = 0.0;
+                        scratch.r[vi] = 0.0;
+                        scratch.touched.push(v);
+                    }
+                    if scratch.in_queue_gen[vi] != gen {
+                        scratch.in_queue_gen[vi] = gen;
+                        scratch.r[vi] = 0.0;
+                        boundary_list.push(v);
+                    }
+                    scratch.r[vi] += one_m_a * (w as f64) * xu;
+                }
+            }
+        }
+
+        let mut added = 0usize;
+        for &v in &boundary_list {
+            let vi = v as usize;
+            scratch.in_queue_gen[vi] = 0;
+            let dv = graph.out_weight_sum(v).max(1.0);
+            if scratch.r[vi] / dv >= epsilon {
+                local_map[vi] = active.len() as u32;
+                active.push(v);
+                x_s.push(0.0);
+                b_s.push(0.0);
+                d_s.push(dv);
+                added += 1;
+            }
+        }
+
+        if added == 0 {
+            break;
+        }
+        if steps_used >= budget.max_steps {
+            truncated = true;
+            break;
+        }
+    }
+
+    // Write final p[u] = alpha * D_uu * x_u and internal residual r[u] into scratch.
+    for i in 0..active.len() {
+        let u = active[i];
+        let ui = u as usize;
+        scratch.p[ui] = alpha * d_s[i] * x_s[i];
+        scratch.r[ui] = r_cg.get(i).copied().unwrap_or(0.0).max(0.0);
+    }
+
+    finalize_ppr_from_scratch(
+        graph,
+        scratch,
+        gen,
+        clean_seeds.len() as u64,
+        steps_used,
+        edge_visits,
+        truncated,
+    )
+}
+
+fn empty_ppr() -> AnytimeResult<LocalPprResult> {
+    AnytimeResult {
+        value: LocalPprResult {
+            ranked_nodes: Vec::new(),
+            sweep_cluster: Vec::new(),
+            sweep_conductance: 1.0,
+            probability_mass: 0.0,
+            residual_mass: 0.0,
+            touched_nodes: 0,
+            edge_visits: 0,
+        },
+        score: 1.0,
+        steps_used: 0,
+        work: WorkAccounting::default(),
+        truncated: false,
+        digest: sha256(b"graphapp-ppr-empty"),
+    }
+}
+
+fn finalize_ppr_from_scratch(
+    graph: &WeightedCsr,
+    scratch: &mut PprScratch,
+    gen: u32,
+    init_steps: u64,
+    steps_used: u64,
+    edge_visits: u64,
+    truncated: bool,
+) -> AnytimeResult<LocalPprResult> {
+    let mut probability_mass = 0.0f64;
+    let mut residual_mass = 0.0f64;
+    let mut ranked_nodes: Vec<(u32, f64)> = Vec::with_capacity(scratch.touched.len());
+    let mut sweep_order: Vec<(u32, f64)> = Vec::with_capacity(scratch.touched.len());
+
+    for &u in &scratch.touched {
+        let ui = u as usize;
+        let pu = scratch.p[ui];
+        let ru = scratch.r[ui];
+        probability_mass += pu;
+        residual_mass += ru;
+        if pu > 0.0 {
+            ranked_nodes.push((u, pu));
+            let dw = graph.out_weight_sum(u).max(1e-9);
+            sweep_order.push((u, pu / dw));
+        }
+    }
+
     ranked_nodes.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    // Degree-normalized sweep cut over nonzero support of `p`.
-    let mut sweep_order: Vec<(u32, f64)> = ranked_nodes
-        .iter()
-        .map(|&(u, val)| {
-            let dw = get_deg(u, &mut deg_cache).max(1e-9);
-            (u, val / dw)
-        })
-        .collect();
     sweep_order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    // O(1) graph volume lookup: keeps local_push_ppr strictly sublinear in N.
     let total_vol = graph.total_weight();
-
-    let mut in_set: BTreeMap<u32, bool> = BTreeMap::new();
     let mut vol_s = 0.0f64;
     let mut cut_s = 0.0f64;
     let mut best_cond = 1.0f64;
     let mut best_prefix_len = 0usize;
+    let mut sweep_edges = 0u64;
 
+    // Zero-BTreeMap sweep cut using `scratch.in_set_gen[v] == gen`!
     for (idx, &(u, _)) in sweep_order.iter().enumerate() {
-        let du = get_deg(u, &mut deg_cache);
+        let du = graph.out_weight_sum(u);
         vol_s += du;
-        // Incremental cut update for undirected/directed out-edges:
-        // edges from u to existing S leave the cut; edges from u to outside S enter the cut.
         let targets = graph.out_targets(u);
         let weights = graph.out_weights(u);
+        sweep_edges += targets.len() as u64;
         for (&v, &w) in targets.iter().zip(weights.iter()) {
             if v == u {
                 continue;
             }
-            if *in_set.get(&v).unwrap_or(&false) {
+            if scratch.in_set_gen[v as usize] == gen {
                 cut_s -= w as f64;
             } else {
                 cut_s += w as f64;
             }
         }
-        in_set.insert(u, true);
+        scratch.in_set_gen[u as usize] = gen;
 
         let denom = vol_s.min((total_vol - vol_s).max(0.0));
         if denom > 1e-12 {
@@ -618,7 +1091,7 @@ pub fn local_push_ppr(
         .collect();
     sweep_cluster.sort_unstable();
 
-    let mut buf = Vec::with_capacity(64 + ranked_nodes.len() * 12);
+    let mut buf = Vec::with_capacity(64 + ranked_nodes.len().min(64) * 12);
     buf.extend_from_slice(b"graphapp-ppr-v1");
     buf.extend_from_slice(&best_cond.to_bits().to_le_bytes());
     for &(u, val) in ranked_nodes.iter().take(64) {
@@ -626,6 +1099,7 @@ pub fn local_push_ppr(
         buf.extend_from_slice(&val.to_bits().to_le_bytes());
     }
     let digest = sha256(&buf);
+    let touched_nodes = scratch.touched.len();
 
     AnytimeResult {
         value: LocalPprResult {
@@ -635,9 +1109,15 @@ pub fn local_push_ppr(
             probability_mass,
             residual_mass,
             touched_nodes,
+            edge_visits: edge_visits + sweep_edges,
         },
         score: best_cond,
         steps_used,
+        work: WorkAccounting {
+            init_steps,
+            refine_steps: steps_used,
+            verify_steps: sweep_edges,
+        },
         truncated,
         digest,
     }
@@ -647,24 +1127,15 @@ pub fn local_push_ppr(
 // 4. Deterministic UCB1 Bandit Rollout Allocator
 // =========================================================================
 
-/// Confidence-bounded estimate for one candidate arm/hypothesis.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArmEstimate {
     pub arm_id: usize,
     pub pulls: u64,
     pub mean: f64,
-    /// Lower confidence bound (`mean - radius`).
     pub lcb: f64,
-    /// Upper confidence bound (`mean + radius`).
     pub ucb: f64,
 }
 
-/// Deterministic UCB1 bandit allocator over `num_arms` candidates.
-///
-/// Concentrates a finite `Budget` of stochastic/approximate probes on the most
-/// promising candidates while reporting explicit `[lcb, mean, ucb]` bounds.
-/// `eval_arm(arm_id, pull_idx, deterministic_seed) -> f64` should return a
-/// bounded score (nominally in `[0.0, 1.0]`).
 pub fn ucb1_rollout_rank<F>(
     num_arms: usize,
     exploration_c: f64,
@@ -681,6 +1152,7 @@ where
             value: Vec::new(),
             score: 0.0,
             steps_used: 0,
+            work: WorkAccounting::default(),
             truncated: num_arms > 0,
             digest,
         };
@@ -689,8 +1161,8 @@ where
     let mut pulls = vec![0u64; num_arms];
     let mut sum = vec![0.0f64; num_arms];
     let mut steps_used = 0u64;
+    let mut init_steps = 0u64;
 
-    // Warmup: pull each arm once while budget permits.
     for arm in 0..num_arms {
         if steps_used >= budget.max_steps {
             break;
@@ -700,9 +1172,9 @@ where
         pulls[arm] = 1;
         sum[arm] = r;
         steps_used += 1;
+        init_steps += 1;
     }
 
-    // UCB1 loop for remaining budget.
     while steps_used < budget.max_steps {
         let ln_t = (steps_used as f64).ln().max(0.0);
         let mut best_arm = 0usize;
@@ -777,24 +1249,24 @@ where
         value: estimates,
         score: best_score,
         steps_used,
-        // UCB1 always runs to its full allocated sample budget.
+        work: WorkAccounting {
+            init_steps,
+            refine_steps: steps_used - init_steps,
+            verify_steps: 0,
+        },
         truncated: false,
         digest,
     }
 }
 
 // =========================================================================
-// 5. Landmark Triangle-Inequality Index + Weighted Anytime A* (ALT)
+// 5. ALT Landmark Index + Generation-Stamped Weighted Anytime A*
 // =========================================================================
 
-/// Precomputed landmark distance tables supporting `O(L)` admissible lower
-/// bounds and upper bounds between any two vertices of a [`WeightedCsr`].
 #[derive(Clone, Debug)]
 pub struct LandmarkIndex {
     pub landmarks: Vec<u32>,
-    /// `from_landmark[l][v]` = shortest directed distance `landmarks[l] -> v`.
     from_landmark: Vec<Vec<f64>>,
-    /// `to_landmark[l][v]` = shortest directed distance `v -> landmarks[l]`.
     to_landmark: Vec<Vec<f64>>,
 }
 
@@ -817,7 +1289,6 @@ impl PartialOrd for HeapItem {
 }
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap order with deterministic ascending vertex tie-break.
         other
             .key
             .total_cmp(&self.key)
@@ -856,8 +1327,6 @@ fn dijkstra_all(graph: &WeightedCsr, src: u32, reverse: bool) -> Vec<f64> {
 }
 
 impl LandmarkIndex {
-    /// Build an ALT landmark index with `num_landmarks` well-spaced deterministic
-    /// landmarks using greedy furthest-point selection seeded by `seed`.
     pub fn build(graph: &WeightedCsr, num_landmarks: usize, seed: u64) -> Self {
         let n = graph.num_nodes();
         if n == 0 || num_landmarks == 0 {
@@ -890,7 +1359,6 @@ impl LandmarkIndex {
             from_landmark.push(fwd);
             to_landmark.push(rev);
 
-            // Next landmark: furthest finite vertex from existing landmarks.
             let mut next_l = None;
             let mut best_d = -1.0f64;
             for (v, &d) in min_dist_to_set.iter().enumerate() {
@@ -902,7 +1370,6 @@ impl LandmarkIndex {
             match next_l {
                 Some(nl) => cur = nl,
                 None => {
-                    // Disconnected component fallback: pick next unchosen vertex.
                     let mut found = None;
                     for offset in 0..n {
                         let cand = ((rng.next_u64() % n as u64) as u32 + offset) % n;
@@ -926,8 +1393,6 @@ impl LandmarkIndex {
         }
     }
 
-    /// Admissible triangle-inequality lower bound on directed shortest path
-    /// distance `dist(u -> v)` in `O(L)` time.
     #[inline]
     pub fn lower_bound(&self, u: u32, v: u32) -> f64 {
         if u == v {
@@ -956,8 +1421,6 @@ impl LandmarkIndex {
         lb
     }
 
-    /// Triangle-inequality upper bound `min_l (dist(u -> l) + dist(l -> v))`
-    /// in `O(L)` time (`f64::INFINITY` if no landmark bridges `u` and `v`).
     #[inline]
     pub fn upper_bound(&self, u: u32, v: u32) -> f64 {
         if u == v {
@@ -975,31 +1438,60 @@ impl LandmarkIndex {
     }
 }
 
-/// Output of [`anytime_landmark_astar`].
+/// Reusable generation-stamped scratch buffer for zero-`BTreeMap` ALT A*.
+#[derive(Clone, Debug, Default)]
+pub struct AstarScratch {
+    seen_gen: Vec<u32>,
+    g_score: Vec<f64>,
+    parent: Vec<u32>,
+    heap: BinaryHeap<HeapItem>,
+    cur_gen: u32,
+}
+
+impl AstarScratch {
+    pub fn with_capacity(n: usize) -> Self {
+        AstarScratch {
+            seen_gen: vec![0; n],
+            g_score: vec![f64::INFINITY; n],
+            parent: vec![u32::MAX; n],
+            heap: BinaryHeap::with_capacity(256),
+            cur_gen: 0,
+        }
+    }
+
+    #[inline]
+    fn prepare(&mut self, n: usize) -> u32 {
+        if self.seen_gen.len() < n {
+            self.seen_gen.resize(n, 0);
+            self.g_score.resize(n, f64::INFINITY);
+            self.parent.resize(n, u32::MAX);
+        }
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.seen_gen.fill(0);
+            self.cur_gen = 1;
+        }
+        self.heap.clear();
+        self.cur_gen
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PathSolution {
-    /// Shortest/approximate path from `src` to `dst`, or `None` if unreachable
-    /// or truncated before reaching `dst`.
     pub path: Option<Vec<u32>>,
-    /// Exact path cost (`f64::INFINITY` if `path` is `None`).
     pub cost: f64,
-    /// Best admissible lower bound at termination.
     pub lower_bound: f64,
 }
 
-/// Weighted anytime ALT A* from `src` to `dst`.
-///
-/// - `heuristic_weight == 1.0`: exact optimal shortest path when not truncated.
-/// - `heuristic_weight > 1.0` (e.g. `1.5` or `2.0`): bounded-suboptimality fast
-///   search (`cost <= heuristic_weight * OPT`) with far fewer expansions.
-/// - Strictly honors `budget.max_steps` node pops.
-pub fn anytime_landmark_astar(
+/// Zero-`BTreeMap` weighted anytime ALT A* using reusable [`AstarScratch`].
+pub fn anytime_landmark_astar_with_scratch(
     graph: &WeightedCsr,
     landmarks: &LandmarkIndex,
     src: u32,
     dst: u32,
     heuristic_weight: f64,
     budget: Budget,
+    scratch: &mut AstarScratch,
 ) -> AnytimeResult<PathSolution> {
     assert!(
         heuristic_weight >= 1.0 && heuristic_weight.is_finite(),
@@ -1019,25 +1511,31 @@ pub fn anytime_landmark_astar(
             },
             score: 0.0,
             steps_used: 0,
+            work: WorkAccounting {
+                init_steps: 1,
+                refine_steps: 0,
+                verify_steps: 0,
+            },
             truncated: false,
             digest,
         };
     }
 
-    let mut g_score: BTreeMap<u32, f64> = BTreeMap::new();
-    let mut parent: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut heap = BinaryHeap::new();
-    g_score.insert(src, 0.0);
-    heap.push(HeapItem {
+    let gen = scratch.prepare(n as usize);
+    scratch.seen_gen[src as usize] = gen;
+    scratch.g_score[src as usize] = 0.0;
+    scratch.parent[src as usize] = u32::MAX;
+    scratch.heap.push(HeapItem {
         key: heuristic_weight * lb0,
         node: src,
     });
 
     let mut steps_used = 0u64;
+    let mut edge_visits = 0u64;
     let mut truncated = false;
     let mut found = false;
 
-    while let Some(HeapItem { key: _, node: u }) = heap.pop() {
+    while let Some(HeapItem { key: _, node: u }) = scratch.heap.pop() {
         if steps_used >= budget.max_steps {
             truncated = true;
             break;
@@ -1047,16 +1545,24 @@ pub fn anytime_landmark_astar(
             found = true;
             break;
         }
-        let gu = *g_score.get(&u).unwrap_or(&f64::INFINITY);
+        let gu = scratch.g_score[u as usize];
         let targets = graph.out_targets(u);
         let weights = graph.out_weights(u);
+        edge_visits += targets.len() as u64;
         for (&v, &w) in targets.iter().zip(weights.iter()) {
+            let vi = v as usize;
             let cand_g = gu + w as f64;
-            if cand_g < *g_score.get(&v).unwrap_or(&f64::INFINITY) {
-                g_score.insert(v, cand_g);
-                parent.insert(v, u);
+            let old_g = if scratch.seen_gen[vi] == gen {
+                scratch.g_score[vi]
+            } else {
+                f64::INFINITY
+            };
+            if cand_g < old_g {
+                scratch.seen_gen[vi] = gen;
+                scratch.g_score[vi] = cand_g;
+                scratch.parent[vi] = u;
                 let f = cand_g + heuristic_weight * landmarks.lower_bound(v, dst);
-                heap.push(HeapItem { key: f, node: v });
+                scratch.heap.push(HeapItem { key: f, node: v });
             }
         }
     }
@@ -1064,16 +1570,16 @@ pub fn anytime_landmark_astar(
     let (path, cost) = if found {
         let mut p = vec![dst];
         let mut cur = dst;
-        while let Some(&prev) = parent.get(&cur) {
-            p.push(prev);
-            cur = prev;
-            if cur == src {
+        while cur != src {
+            let prev = scratch.parent[cur as usize];
+            if prev == u32::MAX {
                 break;
             }
+            p.push(prev);
+            cur = prev;
         }
         p.reverse();
-        let c = *g_score.get(&dst).unwrap_or(&f64::INFINITY);
-        (Some(p), c)
+        (Some(p), scratch.g_score[dst as usize])
     } else {
         (None, f64::INFINITY)
     };
@@ -1096,7 +1602,33 @@ pub fn anytime_landmark_astar(
         },
         score: cost,
         steps_used,
+        work: WorkAccounting {
+            init_steps: 1,
+            refine_steps: edge_visits,
+            verify_steps: 0,
+        },
         truncated,
         digest,
     }
+}
+
+/// Convenience wrapper allocating a one-shot [`AstarScratch`].
+pub fn anytime_landmark_astar(
+    graph: &WeightedCsr,
+    landmarks: &LandmarkIndex,
+    src: u32,
+    dst: u32,
+    heuristic_weight: f64,
+    budget: Budget,
+) -> AnytimeResult<PathSolution> {
+    let mut scratch = AstarScratch::with_capacity(graph.num_nodes() as usize);
+    anytime_landmark_astar_with_scratch(
+        graph,
+        landmarks,
+        src,
+        dst,
+        heuristic_weight,
+        budget,
+        &mut scratch,
+    )
 }

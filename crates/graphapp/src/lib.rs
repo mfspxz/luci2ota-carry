@@ -41,30 +41,40 @@
 pub mod anytime;
 pub mod backend;
 pub mod classes;
+pub mod commitment;
 pub mod csr;
 pub mod engine;
 pub mod focal;
 pub mod hlc;
 pub mod journal;
+pub mod kernels;
 pub mod merge;
 pub mod selfcorrect;
 pub mod sha256;
 pub mod util;
 
 pub use anytime::{
-    anytime_landmark_astar, anytime_tsp_2opt, anytime_tsp_multistart, beam_search_paths,
-    local_push_ppr, tour_cost, ucb1_rollout_rank, AnytimeResult, ArmEstimate, BeamConfig, Budget,
-    LandmarkIndex, LocalPprResult, PathSolution, RankedPath, TspSolution,
+    anytime_landmark_astar, anytime_landmark_astar_with_scratch, anytime_tsp_2opt,
+    anytime_tsp_multistart, beam_search_paths, local_push_ppr, local_push_ppr_active_set,
+    local_push_ppr_with_scratch, tour_cost, ucb1_rollout_rank, AnytimeResult, ArmEstimate,
+    AstarScratch, BeamConfig, Budget, LandmarkIndex, LocalPprResult, PathSolution, PprScratch,
+    PprSession, RankedPath, TspSession, TspSolution, WorkAccounting,
 };
 pub use backend::{
     Backend, DeliverWork, DeliveryScratch, ParallelBackend, SequentialBackend,
 };
+pub use commitment::{
+    blake3_hash, full_state_hash, AdaptiveEncoder, BinaryFingerprint, BlockCommitment,
+    CommitmentUpdateStats, EncodedVector, HashAlg, QuantizedInt8,
+};
 pub use csr::WeightedCsr;
 pub use engine::{ActorClass, Engine, Env, Mailbox, MailboxHeader, Outbox};
 pub use focal::{
-    FocalLens, FocalLensConfig, FocalSubgraph, LaneOverlap, QuotientSketch, SeamEdge, SuperEdge,
-    SuperNode,
+    dot32_scalar, dot32_simd, FastOverlap, FocalLens, FocalLensConfig, FocalScratch,
+    FocalSubgraph, LaneHandle, LaneOverlap, QuotientSketch, SeamEdge, SparseBitset, SuperEdge,
+    SuperNode, SKETCH_DIM,
 };
+pub use kernels::{bfs_adaptive, bfs_pull_only, bfs_push_only, BfsReport, DensePullPageRank};
 pub use merge::{
     application_message, Conflict, DecisionRecord, EvidenceClass, EvidenceRef, Governor,
     GovernorPolicy, GraphSnapshot, LoserDisposition, MergeEvent, MergeJournal, MergeKind,

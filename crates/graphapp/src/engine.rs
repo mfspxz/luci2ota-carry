@@ -157,22 +157,42 @@ impl MailboxHeader {
 /// of silent ring overwrite).
 pub struct Mailbox<M: Copy, const C: usize> {
     slots: [MaybeUninit<M>; C],
+    #[cfg(debug_assertions)]
+    init_flags: [bool; C],
 }
 
 impl<M: Copy, const C: usize> Mailbox<M, C> {
     fn new() -> Self {
         Mailbox {
             slots: [MaybeUninit::uninit(); C],
+            #[cfg(debug_assertions)]
+            init_flags: [false; C],
         }
     }
     #[inline]
     pub(crate) fn put(&mut self, slot: usize, msg: M) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                !self.init_flags[slot],
+                "mailbox ring overwrite detected at slot {slot}"
+            );
+            self.init_flags[slot] = true;
+        }
         self.slots[slot] = MaybeUninit::new(msg);
     }
     /// Read a slot known to have been written by [`Mailbox::put`] while
     /// `header.tail < snap_head <= header.head`.
     #[inline]
     pub(crate) fn take_claimed(&mut self, slot: usize) -> M {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                self.init_flags[slot],
+                "attempted to read uninitialized mailbox slot {slot}"
+            );
+            self.init_flags[slot] = false;
+        }
         // SAFETY: Every caller writes `slot` via `put` strictly before
         // incrementing `header.head`, and `process_range` calls
         // `take_claimed` strictly while `tail < snap_head <= head`.

@@ -22,3 +22,7 @@ path = "src/bin/sc_spike.rs"
 [[bin]]
 name = "focal-bench"
 path = "src/bin/focal_bench.rs"
+
+[[bin]]
+name = "spec0005-bench"
+path = "src/bin/spec0005_bench.rs"
