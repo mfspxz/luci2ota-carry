@@ -190,7 +190,7 @@ impl CapabilityLeaseBroker {
             &lease.scope,
             lease.expires_at_ms,
         );
-        if expected != lease.mac {
+        if !expected.ct_eq(&lease.mac) {
             return Err(PolicyError::InvalidLease(lease.lease_id.clone()));
         }
         if lease.scope != required_scope {
@@ -209,17 +209,12 @@ impl CapabilityLeaseBroker {
         scope: &str,
         expires_at_ms: u64,
     ) -> ContentDigest {
-        let mut payload = Vec::with_capacity(128);
-        payload.extend_from_slice(&self.broker_secret);
-        payload.push(0);
-        payload.extend_from_slice(lease_id.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(subject.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(scope.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(&expires_at_ms.to_le_bytes());
-        ContentDigest::hash_domain(b"luci2ota.lease.v1", &payload)
+        let exp = expires_at_ms.to_le_bytes();
+        ContentDigest::keyed_mac(
+            &self.broker_secret,
+            "luci2ota.lease.v2",
+            &[lease_id.as_bytes(), subject.as_bytes(), scope.as_bytes(), &exp],
+        )
     }
 }
 
@@ -320,6 +315,17 @@ mod tests {
         broker.revoke(&lease.lease_id);
         assert!(matches!(
             broker.verify(&lease, "read:matter-19", 1200),
+            Err(PolicyError::InvalidLease(_))
+        ));
+
+        // Regression test (ADV-L3-01): embedded NUL bytes must never allow
+        // moving bytes between subject and scope across length-prefixed MAC.
+        let nul_legit = broker.issue("agent\0write:all", "x", 1000, 5000);
+        let mut nul_forged = nul_legit.clone();
+        nul_forged.subject = "agent".into();
+        nul_forged.scope = "write:all\0x".into();
+        assert!(matches!(
+            broker.verify(&nul_forged, "write:all\0x", 1200),
             Err(PolicyError::InvalidLease(_))
         ));
     }

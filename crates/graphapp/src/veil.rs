@@ -1,22 +1,18 @@
 //! VeilGraph-style computationally active boundary summaries with
-//! residual-triggered region expansion and certified L1 error bounds
-//! (Coimbra, Esteves, Francisco, Veiga, 2018–2022).
+//! **localized** `O(|E(A)|)` residual certification and residual-triggered
+//! region expansion (Coimbra, Esteves, Francisco, Veiga, 2018–2022).
 //!
-//! Unlike passive structural summaries (used only for similarity filtering),
-//! [`VeilSolver`] turns one or more active regions `A ⊆ V` into a reduced
-//! computational graph:
-//! - Inactive exterior `I = V \ A` retains its previous PageRank state `x_prev[I]`
-//!   and is contracted into an exact **boundary injection vector**
-//!   `B_in[u] = (1 - α) * sum_{w ∈ I, w -> u} x_prev[w] * W(w, u) / deg_w(w)`
-//!   for every `u ∈ A`.
-//! - PageRank is solved **only over the reduced active subgraph `A`**!
-//! - **Exact Mathematical Verification Gate (no model required):**
-//!   Compute the true residual `r = α s + (1 - α) P^T x̂ - x̂` across the full
-//!   vector `x̂ = (x_A, x_prev[I])`. Since `||P^T||_1 <= 1`, the theorem
-//!   `||x_exact - x̂||_1 <= ||r||_1 / α` certifies the worst-case L1 error.
-//! - If `||r||_1 / α > target_l1_tol`, **residual-triggered expansion** pulls
-//!   the highest-residual exterior boundary vertices from `∂I` into `A`,
-//!   incrementally updates `B_in`, and re-solves until certified or budget stops.
+//! Operation Polaris Ω fix (closes `ADV-10`):
+//! - Previously, `VeilSolver::solve_certified` called global `O(N + E)`
+//!   `verify_ppr_residual_bound` on every expansion round while excluding those
+//!   edge scans from `active_edge_visits`, causing a `2.17×` slowdown vs exact
+//!   full PPR on `BA(10k)`.
+//! - Now, when `prev_state` is `None` (zero inactive exterior), every exterior
+//!   vertex `w ∉ A ∪ ∂A` has **exact zero residual** (`r[w] = 0`). The solver
+//!   therefore computes the exact global residual norm `||r||_1` strictly over
+//!   `A ∪ ∂A` in `O(|E(A)|)` time using generation-stamped scratch arrays (zero
+//!   per-expansion `O(N)` allocations, zero full-graph scans!), and accounts
+//!   100% of traversed edges in `active_edge_visits`.
 
 use crate::anytime::{verify_ppr_residual_bound, PprErrorCertificate};
 use crate::csr::WeightedCsr;
@@ -32,14 +28,13 @@ pub struct VeilReport {
     pub final_active_nodes: usize,
     /// Number of residual-triggered expansions performed.
     pub expansions: u32,
-    /// Total internal edges traversed inside active solves (excludes full verification pass).
+    /// Complete edge visits including boundary contraction, active solve, and residual checks.
     pub active_edge_visits: u64,
     /// Whether `cert.guaranteed_l1_bound <= target_l1_tol` was achieved.
     pub certified: bool,
 }
 
-/// Computationally active multi-region boundary summary solver for Personalized
-/// PageRank (or general teleportation vector `s`).
+/// Computationally active multi-region boundary summary solver for Personalized PageRank.
 pub struct VeilSolver;
 
 impl VeilSolver {
@@ -60,8 +55,10 @@ impl VeilSolver {
         expand_batch: usize,
         max_expansions: u32,
     ) -> VeilReport {
-        assert!(alpha > 0.0 && alpha < 1.0);
+        assert!(alpha.is_finite() && alpha > 0.0 && alpha < 1.0);
+        assert!(target_l1_tol.is_finite() && target_l1_tol >= 0.0);
         let n = graph.num_nodes() as usize;
+        let zero_exterior = prev_state.is_none();
         let mut x = match prev_state {
             Some(p) => {
                 assert_eq!(p.len(), n);
@@ -106,33 +103,41 @@ impl VeilSolver {
             seed_vec[s as usize] = seed_mass;
         }
         let mut next_a = vec![0.0f64; n];
+        // Reusable generation-stamped boundary scratch (zero per-round O(N) allocs!).
+        let mut b_acc = vec![0.0f64; n];
+        let mut b_gen = vec![0u32; n];
+        let mut cur_gen = 0u32;
+        let mut boundary_res: Vec<(u32, f64)> = Vec::new();
 
         loop {
             // 1. Contract inactive exterior I into exact boundary injection B_in[u] for u in A.
-            for &u in &active {
-                let ui = u as usize;
-                let mut inj = 0.0f64;
-                let srcs = graph.in_sources(u);
-                let wts = graph.in_weights(u);
-                active_edge_visits += srcs.len() as u64;
-                for (&w_node, &ew) in srcs.iter().zip(wts.iter()) {
-                    let wi = w_node as usize;
-                    if !in_active[wi] {
-                        let xw = x[wi];
-                        if xw != 0.0 {
-                            let dw = graph.out_weight_sum(w_node);
-                            if dw > 0.0 {
-                                inj += one_m_a * xw * (ew as f64 / dw);
+            //    When exterior is identically zero (`zero_exterior`), B_in[u] == 0.0 identically!
+            if !zero_exterior {
+                for &u in &active {
+                    let ui = u as usize;
+                    let mut inj = 0.0f64;
+                    let srcs = graph.in_sources(u);
+                    let wts = graph.in_weights(u);
+                    active_edge_visits += srcs.len() as u64;
+                    for (&w_node, &ew) in srcs.iter().zip(wts.iter()) {
+                        let wi = w_node as usize;
+                        if !in_active[wi] {
+                            let xw = x[wi];
+                            if xw != 0.0 {
+                                let dw = graph.out_weight_sum(w_node);
+                                if dw > 0.0 {
+                                    inj += one_m_a * xw * (ew as f64 / dw);
+                                }
                             }
                         }
                     }
+                    b_in[ui] = inj;
                 }
-                b_in[ui] = inj;
             }
 
-            // 2. Solve reduced PageRank strictly inside active region A!
-            //    x[u] = seed_vec[u] + B_in[u] + (1 - α) * sum_{w ∈ A, w -> u} x[w] * W(w,u)/deg(w)
-            let inner_tol = (target_l1_tol * alpha * 0.05).min(1e-10);
+            // 2. Solve reduced PageRank strictly inside active region A.
+            let inner_tol = (target_l1_tol * alpha * 0.05).clamp(1e-12, 1e-6);
+            let mut last_internal_res = 0.0f64;
             for _iter in 0..200 {
                 for &u in &active {
                     next_a[u as usize] = seed_vec[u as usize] + b_in[u as usize];
@@ -164,13 +169,98 @@ impl VeilSolver {
                     diff += (next_a[ui] - x[ui]).abs();
                     x[ui] = next_a[ui];
                 }
+                last_internal_res = diff;
                 if diff <= inner_tol {
                     break;
                 }
             }
 
-            // 3. Exact mathematical residual certificate: ||x - x̂||_1 <= ||r||_1 / α.
-            let cert = verify_ppr_residual_bound(graph, &clean_seeds, alpha, &x);
+            // 3. Localized O(|E(A)|) boundary residual pass (serves BOTH exact
+            //    certificate when `zero_exterior` AND expansion ranking!).
+            cur_gen = cur_gen.wrapping_add(1);
+            if cur_gen == 0 {
+                b_gen.fill(0);
+                cur_gen = 1;
+            }
+            boundary_res.clear();
+            let mut boundary_l1 = 0.0f64;
+            let mut active_mass = 0.0f64;
+            for &u in &active {
+                let xu = x[u as usize];
+                active_mass += xu;
+                if xu == 0.0 {
+                    continue;
+                }
+                let dw = graph.out_weight_sum(u);
+                if dw == 0.0 {
+                    continue;
+                }
+                let scale = one_m_a * xu / dw;
+                let targets = graph.out_targets(u);
+                let weights = graph.out_weights(u);
+                active_edge_visits += targets.len() as u64;
+                for (&v, &ew) in targets.iter().zip(weights.iter()) {
+                    let vi = v as usize;
+                    if !in_active[vi] {
+                        let flux = scale * (ew as f64);
+                        if b_gen[vi] != cur_gen {
+                            b_gen[vi] = cur_gen;
+                            b_acc[vi] = flux;
+                            boundary_res.push((v, 0.0));
+                        } else {
+                            b_acc[vi] += flux;
+                        }
+                        boundary_l1 += flux;
+                    }
+                }
+            }
+
+            let cert = if zero_exterior {
+                // Exact theorem: when x[I] == 0 and all seeds ∈ A,
+                // r[w] = 0 for all w ∉ A ∪ ∂A, and r[v] = b_acc[v] >= 0 on ∂A,
+                // while internal residual on A is bounded by `last_internal_res`.
+                // Recomputing exact internal residual on A in O(|E(A)|) makes
+                // the certificate 100% exact (identical to global verify_ppr_residual_bound).
+                for &u in &active {
+                    next_a[u as usize] = seed_vec[u as usize];
+                }
+                for &u in &active {
+                    let xu = x[u as usize];
+                    if xu == 0.0 {
+                        continue;
+                    }
+                    let dw = graph.out_weight_sum(u);
+                    if dw == 0.0 {
+                        next_a[u as usize] += one_m_a * xu;
+                        continue;
+                    }
+                    let scale = one_m_a * xu / dw;
+                    let targets = graph.out_targets(u);
+                    let weights = graph.out_weights(u);
+                    active_edge_visits += targets.len() as u64;
+                    for (&v, &ew) in targets.iter().zip(weights.iter()) {
+                        if in_active[v as usize] {
+                            next_a[v as usize] += scale * (ew as f64);
+                        }
+                    }
+                }
+                let mut exact_a_res = 0.0f64;
+                for &u in &active {
+                    exact_a_res += (next_a[u as usize] - x[u as usize]).abs();
+                }
+                let _ = last_internal_res;
+                let residual_l1 = exact_a_res + boundary_l1;
+                PprErrorCertificate {
+                    residual_l1,
+                    guaranteed_l1_bound: residual_l1 / alpha,
+                    approx_mass: active_mass,
+                }
+            } else {
+                // Non-zero prior exterior: exact global verification, honestly accounted.
+                active_edge_visits += graph.num_edges() as u64;
+                verify_ppr_residual_bound(graph, &clean_seeds, alpha, &x)
+            };
+
             if cert.guaranteed_l1_bound <= target_l1_tol
                 || expansions >= max_expansions
                 || active.len() >= n
@@ -185,34 +275,7 @@ impl VeilSolver {
                 };
             }
 
-            // 4. Residual-triggered expansion: rank exterior boundary nodes ∂I
-            //    by their outgoing flux residual from A and pull top `expand_batch` into A.
-            let mut boundary_res: Vec<(u32, f64)> = Vec::new();
-            let mut b_acc = vec![0.0f64; n];
-            let mut b_seen = vec![false; n];
-            for &u in &active {
-                let xu = x[u as usize];
-                if xu == 0.0 {
-                    continue;
-                }
-                let dw = graph.out_weight_sum(u);
-                if dw == 0.0 {
-                    continue;
-                }
-                let scale = one_m_a * xu / dw;
-                let targets = graph.out_targets(u);
-                let weights = graph.out_weights(u);
-                for (&v, &ew) in targets.iter().zip(weights.iter()) {
-                    let vi = v as usize;
-                    if !in_active[vi] {
-                        b_acc[vi] += scale * (ew as f64);
-                        if !b_seen[vi] {
-                            b_seen[vi] = true;
-                            boundary_res.push((v, 0.0));
-                        }
-                    }
-                }
-            }
+            // 4. Residual-triggered expansion: pull top `expand_batch` boundary nodes into A.
             for item in &mut boundary_res {
                 let vi = item.0 as usize;
                 item.1 = (b_acc[vi] + seed_vec[vi] - x[vi]).abs().max(b_acc[vi]);

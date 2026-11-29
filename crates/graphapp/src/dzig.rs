@@ -1,23 +1,30 @@
-//! DZiG-style change-aware incremental propagation (Mariappan, Che, Vora,
-//! EuroSys 2021) for dynamic graph PageRank under batch edge mutations.
+//! Change-aware, truly bulk-synchronous incremental PageRank under dynamic
+//! edge mutations (`ChangeAwareDeltaPageRank`, aliased as `DzigPageRank` for
+//! API compatibility).
 //!
-//! Core mechanism:
-//! - Rather than recomputing the entire graph (or even every node in a
-//!   topological dependency cone), each vertex tracks **`last_emitted[u]`** —
-//!   the exact contribution (`rank[u] / out_deg[u]`) it last propagated to its
-//!   outgoing neighbors — NOT merely its last calculated rank.
-//! - On a batch of edge insertions/deletions:
-//!   1. For every mutated source vertex `u`, adjust neighbors' accumulated sum
-//!      `accum[v]` for removed/added edges using `last_emitted[u]`, then mark
-//!      affected vertices active.
-//!   2. In bulk-synchronous delta rounds, each active vertex `u` computes its
-//!      new contribution `new_c = rank[u] / out_deg[u]`.
-//!   3. If `|new_c - last_emitted[u]| > delta_eps`: propagate ONLY
-//!      `delta = new_c - last_emitted[u]` to `out_edges(u)` and update
-//!      `last_emitted[u] = new_c`.
-//!   4. Otherwise: **withhold** propagation while leaving `last_emitted[u]`
-//!      unchanged so future sub-threshold increments accumulate cleanly without
-//!      silently dropping mass!
+//! Honest algorithmic scope (Operation Polaris Ω):
+//! - This is a single-threaded, change-aware BSP delta propagator tracking
+//!   `last_emitted[u]` per vertex. It does **not** claim to be a full
+//!   reimplementation of GraphBolt/DZiG (EuroSys 2021), which adds parallel
+//!   OpenMP/Cilk execution, per-iteration history, non-monotonic retraction,
+//!   and an adaptive cost-model fallback.
+//! - **Invariants enforced (fixes ADV-01, ADV-02, ADV-04, interrupted-frontier):**
+//!   1. **Zero stale `last_emitted` on degree-0 transition:** Whenever a vertex's
+//!      out-degree drops to `0`, `last_emitted[u]` is immediately reset to `0.0`
+//!      so a later edge insertion can never emit phantom historical mass.
+//!   2. **Zero lost withheld or interrupted frontiers:** Any vertex whose update
+//!      is withheld below `delta_eps` OR left in an unfinished frontier when
+//!      `max_iters` expires is retained in `pending_frontier` and automatically
+//!      resumed on the next `apply_batch` / `resume` call.
+//!   3. **True Bulk-Synchronous Parallel (BSP) Phase 2:** Outgoing deltas are
+//!      accumulated into a separate `delta_in` buffer and committed to `accum`
+//!      only at the round barrier, guaranteeing `0.0` order dependence across
+//!      arbitrary mutation permutations.
+//!   4. **Explicit `DanglingMode`:** Supports `Leaky`, `SelfLoop`, and
+//!      `UniformRedistribute` (LDBC Graphalytics standard), with `apply_batch`
+//!      and `recompute_full` mathematically identical under every mode.
+
+use crate::csr::DanglingMode;
 
 /// A single directed edge mutation in a dynamic batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,54 +33,95 @@ pub enum EdgeMutation {
     Delete(u32, u32),
 }
 
-/// Telemetry returned by [`DzigPageRank::apply_batch`] or [`DzigPageRank::recompute_full`].
+/// Telemetry returned by [`ChangeAwareDeltaPageRank::apply_batch`],
+/// [`ChangeAwareDeltaPageRank::resume`], or [`ChangeAwareDeltaPageRank::recompute_full`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DzigBatchStats {
     pub iterations: u32,
     pub active_vertex_updates: u64,
     pub edges_processed: u64,
     pub withheld_propagations: u64,
+    /// `true` iff convergence halted early because `max_iters` was reached
+    /// (unfinished frontier is preserved in `pending_frontier` for `resume`).
+    pub interrupted: bool,
 }
 
-/// Dynamic change-aware incremental PageRank engine (`DanglingMode::Leaky`
-/// semantics: `rank[v] = (1 - d) / N + d * sum_{u -> v} rank[u] / out_deg[u]`).
+/// Backwards-compatible alias for [`ChangeAwareDeltaPageRank`].
+pub type DzigPageRank = ChangeAwareDeltaPageRank;
+
+/// Dynamic change-aware bulk-synchronous incremental PageRank engine.
 #[derive(Clone, Debug)]
-pub struct DzigPageRank {
+pub struct ChangeAwareDeltaPageRank {
     n: usize,
     damping: f64,
+    dangling_mode: DanglingMode,
     adj: Vec<Vec<u32>>,
     rank: Vec<f64>,
     /// Maintained sum of `last_emitted[u]` over all incoming edges `u -> v`.
     accum: Vec<f64>,
     /// Exact contribution `rank[u] / out_deg[u]` last emitted to `adj[u]`.
+    /// Invariant: whenever `adj[u].is_empty()`, `last_emitted[u] == 0.0`.
     last_emitted: Vec<f64>,
-    /// Reusable generation-stamped active frontier buffers.
+    /// Maintained sum of `rank[u]` over all dangling (`out_deg == 0`) vertices.
+    dangling_mass: f64,
+    /// Generation-stamped BSP frontier & delta-accumulation buffers.
     active_gen: Vec<u32>,
+    delta_gen: Vec<u32>,
+    withheld_gen: Vec<u32>,
     cur_gen: u32,
     frontier: Vec<u32>,
     next_frontier: Vec<u32>,
+    delta_in: Vec<f64>,
+    /// Vertices with unfinished work (either interrupted by `max_iters` or
+    /// previously withheld below `delta_eps`) so mass is never silently lost.
+    pending_frontier: Vec<u32>,
+    withheld_nodes: Vec<u32>,
 }
 
-impl DzigPageRank {
-    /// Build from initial directed edges and converge to fixed point (`tol`).
+impl ChangeAwareDeltaPageRank {
+    /// Build with default `DanglingMode::Leaky` (legacy constructor compatibility).
     pub fn new(n: usize, edges: &[(u32, u32)], damping: f64, tol: f64, max_iters: u32) -> Self {
+        Self::new_with_mode(n, edges, damping, DanglingMode::Leaky, tol, max_iters)
+    }
+
+    /// Build with an explicit [`DanglingMode`] (`Leaky`, `SelfLoop`, or `UniformRedistribute`).
+    pub fn new_with_mode(
+        n: usize,
+        edges: &[(u32, u32)],
+        damping: f64,
+        dangling_mode: DanglingMode,
+        tol: f64,
+        max_iters: u32,
+    ) -> Self {
+        assert!(
+            damping.is_finite() && damping > 0.0 && damping < 1.0,
+            "damping must be finite and in (0, 1), got {damping}"
+        );
+        assert!(tol.is_finite() && tol >= 0.0, "tol must be finite and >= 0");
         let mut adj = vec![Vec::new(); n];
         for &(u, v) in edges {
             if (u as usize) < n && (v as usize) < n {
                 adj[u as usize].push(v);
             }
         }
-        let mut eng = DzigPageRank {
+        let mut eng = ChangeAwareDeltaPageRank {
             n,
             damping,
+            dangling_mode,
             adj,
             rank: vec![0.0; n],
             accum: vec![0.0; n],
             last_emitted: vec![0.0; n],
+            dangling_mass: 0.0,
             active_gen: vec![0; n],
+            delta_gen: vec![0; n],
+            withheld_gen: vec![0; n],
             cur_gen: 0,
             frontier: Vec::with_capacity(n.min(4096)),
             next_frontier: Vec::with_capacity(n.min(4096)),
+            delta_in: vec![0.0; n],
+            pending_frontier: Vec::new(),
+            withheld_nodes: Vec::new(),
         };
         let _ = eng.recompute_full(tol, max_iters);
         eng
@@ -83,14 +131,25 @@ impl DzigPageRank {
         &self.rank
     }
 
+    pub fn dangling_mode(&self) -> DanglingMode {
+        self.dangling_mode
+    }
+
     pub fn num_edges(&self) -> usize {
         self.adj.iter().map(Vec::len).sum()
     }
 
+    pub fn pending_count(&self) -> usize {
+        self.pending_frontier.len() + self.withheld_nodes.len()
+    }
+
     /// Full from-scratch PageRank recomputation (independent baseline oracle
-    /// and initial fixed-point builder). Resynchronizes `accum` and `last_emitted`.
+    /// and initial fixed-point builder). Resynchronizes `accum`, `last_emitted`,
+    /// `dangling_mass`, and clears pending queues.
     pub fn recompute_full(&mut self, tol: f64, max_iters: u32) -> DzigBatchStats {
         let n = self.n;
+        self.pending_frontier.clear();
+        self.withheld_nodes.clear();
         if n == 0 {
             return DzigBatchStats::default();
         }
@@ -104,9 +163,11 @@ impl DzigPageRank {
         for iter in 0..max_iters {
             iterations = iter + 1;
             next_accum.fill(0.0);
+            let mut dang_sum = 0.0f64;
             for u in 0..n {
                 let deg = self.adj[u].len();
                 if deg == 0 {
+                    dang_sum += self.rank[u];
                     self.last_emitted[u] = 0.0;
                     continue;
                 }
@@ -117,9 +178,20 @@ impl DzigPageRank {
                     next_accum[v as usize] += c;
                 }
             }
+            let uniform_dang = if self.dangling_mode == DanglingMode::UniformRedistribute {
+                self.damping * dang_sum / n as f64
+            } else {
+                0.0
+            };
             let mut l1_diff = 0.0f64;
             for v in 0..n {
-                let nr = base + self.damping * next_accum[v];
+                let self_dang =
+                    if self.dangling_mode == DanglingMode::SelfLoop && self.adj[v].is_empty() {
+                        self.damping * self.rank[v]
+                    } else {
+                        0.0
+                    };
+                let nr = base + uniform_dang + self_dang + self.damping * next_accum[v];
                 l1_diff += (nr - self.rank[v]).abs();
                 self.rank[v] = nr;
             }
@@ -128,12 +200,15 @@ impl DzigPageRank {
                 break;
             }
         }
-        // Final sync so `accum` reflects exact `last_emitted` of the returned `rank`.
+
+        // Exact final synchronization of `accum`, `last_emitted`, and `dangling_mass`.
         self.accum.fill(0.0);
+        self.dangling_mass = 0.0;
         for u in 0..n {
             let deg = self.adj[u].len();
             if deg == 0 {
                 self.last_emitted[u] = 0.0;
+                self.dangling_mass += self.rank[u];
                 continue;
             }
             let c = self.rank[u] / deg as f64;
@@ -147,30 +222,40 @@ impl DzigPageRank {
             active_vertex_updates: (iterations as u64) * (n as u64),
             edges_processed,
             withheld_propagations: 0,
+            interrupted: false,
         }
     }
 
     /// Apply a batch of edge insertions/deletions and incrementally update
-    /// PageRank using change-aware `last_emitted` delta propagation.
-    ///
-    /// - `delta_eps`: minimum `|new_contrib - last_emitted[u]|` required to emit
-    ///   a delta along `out_edges(u)` (`0.0` or `1e-12` for near-exact parity;
-    ///   larger values withhold tiny changes until they accumulate past threshold).
+    /// PageRank using true bulk-synchronous change-aware delta propagation.
     pub fn apply_batch(
         &mut self,
         mutations: &[EdgeMutation],
         delta_eps: f64,
         max_iters: u32,
     ) -> DzigBatchStats {
-        if self.n == 0 || mutations.is_empty() {
+        assert!(delta_eps.is_finite() && delta_eps >= 0.0, "delta_eps must be finite >= 0");
+        if self.n == 0 {
             return DzigBatchStats::default();
         }
-        let base = (1.0 - self.damping) / self.n as f64;
         let gen = self.next_gen();
         self.frontier.clear();
 
-        // Phase 1: apply topology mutations and maintain exact `accum` invariant
-        // relative to `last_emitted`.
+        // Re-seed any unfinished frontier from an interrupted prior batch and
+        // any vertices whose delta was previously withheld below threshold.
+        let prev_pending = std::mem::take(&mut self.pending_frontier);
+        for u in prev_pending {
+            self.mark_active(u, gen);
+        }
+        let prev_withheld = std::mem::take(&mut self.withheld_nodes);
+        for u in prev_withheld {
+            self.mark_active(u, gen);
+        }
+
+        // Phase 1: apply topology mutations while strictly preserving the
+        // invariant: `accum[v] == sum_{u -> v} last_emitted[u]` AND
+        // `adj[u].is_empty() => last_emitted[u] == 0.0`.
+        let mut dangling_changed = false;
         for &m in mutations {
             match m {
                 EdgeMutation::Insert(u, v) => {
@@ -178,13 +263,19 @@ impl DzigPageRank {
                     if ui >= self.n || vi >= self.n {
                         continue;
                     }
+                    let was_dangling = self.adj[ui].is_empty();
                     self.adj[ui].push(v);
-                    // Existing `last_emitted[u]` was never sent on this new edge;
-                    // emit it now so `accum` stays exact for all current edges of `u`,
-                    // and mark `u` (degree changed) + `v` (accum changed) active.
-                    let old_c = self.last_emitted[ui];
-                    if old_c != 0.0 {
-                        self.accum[vi] += old_c;
+                    if was_dangling {
+                        self.dangling_mass = (self.dangling_mass - self.rank[ui]).max(0.0);
+                        dangling_changed = true;
+                        // Invariant guarantees `last_emitted[ui] == 0.0` here;
+                        // assert & never emit stale mass.
+                        self.last_emitted[ui] = 0.0;
+                    } else {
+                        let old_c = self.last_emitted[ui];
+                        if old_c != 0.0 {
+                            self.accum[vi] += old_c;
+                        }
                     }
                     self.mark_active(u, gen);
                     self.mark_active(v, gen);
@@ -200,6 +291,14 @@ impl DzigPageRank {
                         if old_c != 0.0 {
                             self.accum[vi] -= old_c;
                         }
+                        if self.adj[ui].is_empty() {
+                            // CRITICAL FIX (ADV-01): u now has 0 outgoing edges;
+                            // reset last_emitted[ui] = 0.0 immediately so a future
+                            // edge insert can NEVER emit stale historical mass!
+                            self.last_emitted[ui] = 0.0;
+                            self.dangling_mass += self.rank[ui];
+                            dangling_changed = true;
+                        }
                         self.mark_active(u, gen);
                         self.mark_active(v, gen);
                     }
@@ -207,50 +306,153 @@ impl DzigPageRank {
             }
         }
 
-        // Phase 2: bulk-synchronous change-aware delta propagation.
+        // In UniformRedistribute mode, any dangling-mass change affects all
+        // vertices uniformly; mark all vertices active if dangling mass shifted.
+        if dangling_changed && self.dangling_mode == DanglingMode::UniformRedistribute {
+            for u in 0..self.n as u32 {
+                self.mark_active(u, gen);
+            }
+        }
+
+        self.run_bsp_rounds(delta_eps, max_iters)
+    }
+
+    /// Resume any interrupted or withheld frontier work without applying new mutations.
+    pub fn resume(&mut self, delta_eps: f64, max_iters: u32) -> DzigBatchStats {
+        self.apply_batch(&[], delta_eps, max_iters)
+    }
+
+    fn run_bsp_rounds(&mut self, delta_eps: f64, max_iters: u32) -> DzigBatchStats {
+        let base = (1.0 - self.damping) / self.n as f64;
         let mut stats = DzigBatchStats::default();
+        let mut new_ranks: Vec<(usize, f64)> = Vec::new();
+        let mut touched_targets: Vec<u32> = Vec::new();
+
         for iter in 0..max_iters {
             if self.frontier.is_empty() {
                 break;
             }
             stats.iterations = iter + 1;
             let next_g = self.next_gen();
+            let d_g = self.next_gen();
+            let w_g = self.next_gen();
             self.next_frontier.clear();
+            new_ranks.clear();
+            touched_targets.clear();
 
-            // Recompute rank for every active vertex from exact `accum`, then
-            // check whether `new_contrib - last_emitted[u]` crosses `delta_eps`.
+            // Canonical ascending sort guarantees identical FP accumulation order
+            // regardless of mutation order (closes ADV-02).
+            self.frontier.sort_unstable();
             let cur_len = self.frontier.len();
             stats.active_vertex_updates += cur_len as u64;
 
+            let uniform_dang = if self.dangling_mode == DanglingMode::UniformRedistribute {
+                self.damping * self.dangling_mass / self.n as f64
+            } else {
+                0.0
+            };
+
+            // BSP Step A: read ONLY previous-round `accum` and compute new ranks & outgoing deltas.
+            let mut dang_delta = 0.0f64;
             for idx in 0..cur_len {
                 let u = self.frontier[idx];
                 let ui = u as usize;
-                let new_rank = (base + self.damping * self.accum[ui]).max(0.0);
-                self.rank[ui] = new_rank;
-
                 let deg = self.adj[ui].len();
-                let new_c = if deg == 0 { 0.0 } else { new_rank / deg as f64 };
+                let new_rank = if deg == 0 {
+                    match self.dangling_mode {
+                        DanglingMode::SelfLoop => {
+                            // Fixed point of r = base + d * accum + d * r  =>  r = (base + d*accum)/(1 - d)
+                            // Using single-step BSP update matches power iteration exactly:
+                            (base + self.damping * self.accum[ui] + self.damping * self.rank[ui])
+                                .max(0.0)
+                        }
+                        DanglingMode::Leaky | DanglingMode::UniformRedistribute => {
+                            (base + uniform_dang + self.damping * self.accum[ui]).max(0.0)
+                        }
+                    }
+                } else {
+                    (base + uniform_dang + self.damping * self.accum[ui]).max(0.0)
+                };
+
+                if deg == 0 {
+                    let dr = new_rank - self.rank[ui];
+                    dang_delta += dr;
+                    if self.dangling_mode == DanglingMode::SelfLoop && dr.abs() > delta_eps {
+                        if self.active_gen[ui] != next_g {
+                            self.active_gen[ui] = next_g;
+                            self.next_frontier.push(u);
+                        }
+                    }
+                    new_ranks.push((ui, new_rank));
+                    self.last_emitted[ui] = 0.0;
+                    continue;
+                }
+
+                new_ranks.push((ui, new_rank));
+                let new_c = new_rank / deg as f64;
                 let diff = new_c - self.last_emitted[ui];
                 if diff.abs() > delta_eps {
                     self.last_emitted[ui] = new_c;
                     stats.edges_processed += deg as u64;
                     for &v in &self.adj[ui] {
                         let vi = v as usize;
-                        self.accum[vi] += diff;
-                        if self.active_gen[vi] != next_g {
-                            self.active_gen[vi] = next_g;
-                            self.next_frontier.push(v);
+                        if self.delta_gen[vi] != d_g {
+                            self.delta_gen[vi] = d_g;
+                            self.delta_in[vi] = diff;
+                            touched_targets.push(v);
+                        } else {
+                            self.delta_in[vi] += diff;
                         }
                     }
-                } else {
-                    // Withhold propagation: `last_emitted[ui]` stays at the last
-                    // actually-propagated value so withheld delta is never lost.
+                } else if diff != 0.0 {
                     stats.withheld_propagations += 1;
+                    if self.withheld_gen[ui] != w_g {
+                        self.withheld_gen[ui] = w_g;
+                        self.withheld_nodes.push(u);
+                    }
                 }
             }
+
+            // BSP Step B (Barrier): commit all new ranks and accumulated deltas atomically.
+            for &(ui, nr) in &new_ranks {
+                self.rank[ui] = nr;
+            }
+            self.dangling_mass = (self.dangling_mass + dang_delta).max(0.0);
+
+            for &v in &touched_targets {
+                let vi = v as usize;
+                self.accum[vi] += self.delta_in[vi];
+                if self.active_gen[vi] != next_g {
+                    self.active_gen[vi] = next_g;
+                    self.next_frontier.push(v);
+                }
+            }
+
+            if self.dangling_mode == DanglingMode::UniformRedistribute
+                && (dang_delta / self.n as f64).abs() > delta_eps
+            {
+                for v in 0..self.n as u32 {
+                    let vi = v as usize;
+                    if self.active_gen[vi] != next_g {
+                        self.active_gen[vi] = next_g;
+                        self.next_frontier.push(v);
+                    }
+                }
+            }
+
             std::mem::swap(&mut self.frontier, &mut self.next_frontier);
         }
 
+        // Preserve any unfinished frontier if `max_iters` interrupted execution!
+        if !self.frontier.is_empty() {
+            stats.interrupted = true;
+            self.pending_frontier.append(&mut self.frontier);
+        }
+        // Deduplicate withheld list cleanly.
+        if self.withheld_nodes.len() > 1 {
+            self.withheld_nodes.sort_unstable();
+            self.withheld_nodes.dedup();
+        }
         stats
     }
 
@@ -259,6 +461,8 @@ impl DzigPageRank {
         self.cur_gen = self.cur_gen.wrapping_add(1);
         if self.cur_gen == 0 {
             self.active_gen.fill(0);
+            self.delta_gen.fill(0);
+            self.withheld_gen.fill(0);
             self.cur_gen = 1;
         }
         self.cur_gen

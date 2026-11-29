@@ -115,23 +115,28 @@ pub fn validate_claim(
     let mut reasons = Vec::new();
 
     // Gate 3 (checked first, as in the receipt-standard blocker
-    // set): an empty or missing claim is unsatisfiable at any level.
-    let claim_present = matches!(artifact.claim, Some(c) if !c.is_empty());
+    // set): an empty, whitespace-only, or missing claim is unsatisfiable.
+    let claim_present = matches!(artifact.claim, Some(c) if !c.trim().is_empty());
     if !claim_present {
         reasons.push(ClaimReason::ClaimMissing);
     }
 
-    // Gate 1: the anchor comes from the caller. The artifact's
-    // embedded anchor is compared, never read as the anchor.
-    let anchor_matches_pin = match artifact.embedded_anchor {
-        None => {
-            reasons.push(ClaimReason::AnchorMissing);
-            false
-        }
-        Some(embedded) if embedded == pinned_anchor => true,
-        Some(_) => {
-            reasons.push(ClaimReason::AnchorMismatch);
-            false
+    // Gate 1: the anchor comes from the caller and must be non-empty.
+    // The artifact's embedded anchor is compared, never read as the anchor.
+    let anchor_matches_pin = if pinned_anchor.is_empty() {
+        reasons.push(ClaimReason::AnchorMissing);
+        false
+    } else {
+        match artifact.embedded_anchor {
+            None => {
+                reasons.push(ClaimReason::AnchorMissing);
+                false
+            }
+            Some(embedded) if embedded == pinned_anchor => true,
+            Some(_) => {
+                reasons.push(ClaimReason::AnchorMismatch);
+                false
+            }
         }
     };
 
@@ -325,5 +330,28 @@ mod tests {
             report2.reasons,
             vec![ClaimReason::EvidenceSignatureInvalid { index: 0 }]
         );
+    }
+
+    #[test]
+    fn regression_adv_lowland_01_rejects_whitespace_claim_and_empty_pin() {
+        let store = evidence_for(&[b"event-1"], REAL_KEY);
+        let ev = as_evidence(&store);
+        let ws = ClaimArtifact {
+            claim: Some("   \t\n  "),
+            embedded_anchor: Some(REAL_KEY),
+            evidence: &ev,
+        };
+        let r1 = validate_claim(&ws, REAL_KEY, &toy_verify);
+        assert!(!r1.proven);
+        assert!(r1.reasons.contains(&ClaimReason::ClaimMissing));
+
+        let empty_pin = ClaimArtifact {
+            claim: Some("valid claim"),
+            embedded_anchor: Some(&[]),
+            evidence: &ev,
+        };
+        let r2 = validate_claim(&empty_pin, &[], &|_, _| true);
+        assert!(!r2.proven);
+        assert!(r2.reasons.contains(&ClaimReason::AnchorMissing));
     }
 }

@@ -32,6 +32,27 @@ impl ContentDigest {
         Self(*hasher.finalize().as_bytes())
     }
 
+    /// Compute an unambiguous, length-prefixed BLAKE3 keyed MAC over structured fields.
+    ///
+    /// Uses `blake3::Hasher::new_keyed` with a domain-derived 32-byte subkey and
+    /// encodes `field_count` plus each field's `u64` byte length before its bytes,
+    /// eliminating delimiter-collision attacks (e.g., embedded NUL bytes).
+    pub fn keyed_mac(key: &[u8; 32], domain: &str, fields: &[&[u8]]) -> Self {
+        let subkey = blake3::derive_key(domain, key);
+        let mut hasher = blake3::Hasher::new_keyed(&subkey);
+        hasher.update(&(fields.len() as u64).to_le_bytes());
+        for field in fields {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// Constant-time digest equality via `blake3::Hash`'s audited `constant_time_eq`.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        blake3::Hash::from(self.0) == blake3::Hash::from(other.0)
+    }
+
     /// Return the raw 32 bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0

@@ -151,11 +151,17 @@ impl EvidenceRecord {
 
     /// NARS evidence revision: combines independent evidence `(w1+ + w2+, w1- + w2-)`.
     ///
-    /// **Fail-closed anti-double-counting rule:** if `self.stamp` and `other.stamp`
-    /// share ANY atomic observation ID, returns `Err(EvidenceOverlap)` so
-    /// re-deriving the same fact through two paths in a DAG can NEVER inflate
-    /// evidential confidence.
+    /// **Fail-closed anti-double-counting rule:**
+    /// - If either stamp is empty (ungrounded claim with zero atomic observations),
+    ///   returns `Err(EvidenceOverlap { shared_ids: vec![] })` (closes `ADV-09A`).
+    /// - If `self.stamp` and `other.stamp` share ANY atomic observation ID,
+    ///   returns `Err(EvidenceOverlap { shared_ids })`.
     pub fn revise(&self, other: &EvidenceRecord) -> Result<EvidenceRecord, EvidenceOverlap> {
+        if self.stamp.ids().is_empty() || other.stamp.ids().is_empty() {
+            return Err(EvidenceOverlap {
+                shared_ids: Vec::new(),
+            });
+        }
         let shared = self.stamp.shared_ids(&other.stamp);
         if !shared.is_empty() {
             return Err(EvidenceOverlap { shared_ids: shared });
@@ -176,8 +182,9 @@ impl EvidenceRecord {
     /// - Conflicting evidence (`w_pos > 0 && w_neg > 0`) ALWAYS maps to `Unknown`.
     /// - Unverified derivations (`exact_verified == false`) ALWAYS map to `Unknown`.
     /// - Missing evidence (`w_pos == 0 && w_neg == 0`) ALWAYS maps to `Unknown`.
+    /// - Empty atomic stamp ALWAYS maps to `Unknown`.
     pub fn ternary_verdict(&self, exact_verified: bool) -> EvidenceVerdict {
-        if !exact_verified {
+        if !exact_verified || self.stamp.ids().is_empty() {
             return EvidenceVerdict::Unknown;
         }
         match (self.truth.w_pos > 0.0, self.truth.w_neg > 0.0) {
@@ -199,9 +206,10 @@ pub struct AttentionItem<T> {
 
 /// Fixed-capacity bounded computational attention queue (ONA-style).
 ///
-/// Enforces hard memory caps (`items.len() <= capacity`), applies durability
-/// decay on ticks, and deterministically evicts the lowest-priority item when
-/// inserting at capacity.
+/// Enforces hard memory caps (`items.len() <= capacity`), rejects non-finite
+/// (`NaN`/`Inf`) priorities so poisoned items can never hijack `pop_highest()`,
+/// applies durability decay on ticks, and deterministically evicts the
+/// lowest-priority item when inserting at capacity.
 #[derive(Clone, Debug)]
 pub struct AttentionBag<T> {
     capacity: usize,
@@ -225,8 +233,12 @@ impl<T> AttentionBag<T> {
         self.items.is_empty()
     }
 
-    /// Insert or refresh an item. Returns the evicted item (if capacity was full).
+    /// Insert or refresh an item. Returns the rejected/evicted item (if capacity
+    /// was full OR if `item.priority` / `item.durability` is non-finite — closes `ADV-09B`).
     pub fn put(&mut self, item: AttentionItem<T>) -> Option<AttentionItem<T>> {
+        if !item.priority.is_finite() || !item.durability.is_finite() {
+            return Some(item);
+        }
         if let Some(existing) = self.items.iter_mut().find(|x| x.id == item.id) {
             existing.priority = existing.priority.max(item.priority);
             existing.durability = existing.durability.max(item.durability);

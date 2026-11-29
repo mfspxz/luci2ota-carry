@@ -10,14 +10,29 @@
 
 use crate::util::Rng;
 
+/// Unified dangling-node (zero out-degree) probability semantics shared across
+/// all PageRank and Personalized PageRank solvers in `graphapp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DanglingMode {
+    /// Drop mass leaving zero out-degree vertices (sub-stochastic / leaky).
+    Leaky,
+    /// Retain `(1 - alpha) * x[u]` at dangling vertex `u` (absorbing self-loop).
+    SelfLoop,
+    /// Redistribute total dangling mass uniformly across all `N` vertices
+    /// (standard LDBC Graphalytics / Brin-Page PageRank semantics).
+    UniformRedistribute,
+}
+
 /// Compact weighted directed graph in dual CSR (forward + reverse).
 ///
 /// Outgoing neighbors per vertex are pre-sorted descending by `weight.total_cmp()`,
-/// then ascending by target vertex ID.
+/// then ascending by target vertex ID. Structural symmetry (`W = W^T`) is
+/// verified once at build time and cached for `O(1)` precondition checks.
 #[derive(Clone, Debug)]
 pub struct WeightedCsr {
     n: u32,
     revision: u64,
+    is_symmetric: bool,
     out_offsets: Vec<u32>,
     out_targets: Vec<u32>,
     out_weights: Vec<f32>,
@@ -56,6 +71,12 @@ impl WeightedCsr {
         let nu = n as usize;
         assert_eq!(node_kind.len(), nu, "node_kind length must equal n");
         assert_eq!(node_weight.len(), nu, "node_weight length must equal n");
+        for (idx, &nw) in node_weight.iter().enumerate() {
+            assert!(
+                nw.is_finite() && nw >= 0.0,
+                "node_weight[{idx}] must be finite and >= 0.0, got {nw}"
+            );
+        }
 
         let mut out_deg = vec![0u32; nu];
         let mut in_deg = vec![0u32; nu];
@@ -122,9 +143,40 @@ impl WeightedCsr {
             }
         }
 
+        // Compute exact symmetry (`W = W^T`) ONCE at build time with two reusable
+        // scratch buffers (O(N + E) build, O(1) per query — fixes REG-PCG-253X).
+        let mut is_symmetric = true;
+        let mut a_buf: Vec<(u32, u32)> = Vec::new();
+        let mut b_buf: Vec<(u32, u32)> = Vec::new();
+        for u in 0..nu {
+            let os = out_offsets[u] as usize;
+            let oe = out_offsets[u + 1] as usize;
+            let is_ = in_offsets[u] as usize;
+            let ie = in_offsets[u + 1] as usize;
+            if oe - os != ie - is_ {
+                is_symmetric = false;
+                break;
+            }
+            a_buf.clear();
+            b_buf.clear();
+            for k in os..oe {
+                a_buf.push((out_targets[k], out_weights[k].to_bits()));
+            }
+            for k in is_..ie {
+                b_buf.push((in_sources[k], in_weights[k].to_bits()));
+            }
+            a_buf.sort_unstable();
+            b_buf.sort_unstable();
+            if a_buf != b_buf {
+                is_symmetric = false;
+                break;
+            }
+        }
+
         WeightedCsr {
             n,
             revision,
+            is_symmetric,
             out_offsets,
             out_targets,
             out_weights,
@@ -427,35 +479,11 @@ impl WeightedCsr {
         self.total_weight
     }
 
-    /// Exact structural symmetry check (`W[u][v] == W[v][u]` for all edges).
-    /// Required precondition for symmetric positive-definite (SPD) solvers such
-    /// as Active-Set PCG, which must fail closed on general directed graphs.
+    /// Exact structural symmetry check (`W[u][v] == W[v][u]` for all edges) in `O(1)`.
+    /// Computed once at CSR construction time; required precondition for SPD solvers.
+    #[inline]
     pub fn is_symmetric(&self) -> bool {
-        for u in 0..self.n {
-            let out_t = self.out_targets(u);
-            let out_w = self.out_weights(u);
-            let in_s = self.in_sources(u);
-            let in_w = self.in_weights(u);
-            if out_t.len() != in_s.len() {
-                return false;
-            }
-            let mut a: Vec<(u32, u32)> = out_t
-                .iter()
-                .zip(out_w.iter())
-                .map(|(&v, &w)| (v, w.to_bits()))
-                .collect();
-            let mut b: Vec<(u32, u32)> = in_s
-                .iter()
-                .zip(in_w.iter())
-                .map(|(&v, &w)| (v, w.to_bits()))
-                .collect();
-            a.sort_unstable();
-            b.sort_unstable();
-            if a != b {
-                return false;
-            }
-        }
-        true
+        self.is_symmetric
     }
 
     /// Barabasi-Albert preferential-attachment undirected scale-free graph
