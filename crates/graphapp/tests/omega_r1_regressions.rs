@@ -81,8 +81,12 @@ fn two_lane_lens() -> (FocalLens, WeightedCsr) {
 #[test]
 fn eviction_of_overlapping_lane_keeps_survivor_switchable() {
     let (mut lens, g) = two_lane_lens();
-    lens.open_cold_view(&g, &[0], Some(2), Some(64));
-    lens.open_cold_view(&g, &[33], Some(2), Some(64)); // overlaps lane 0 on karate
+    // B opens first, A second so A owns the shared vertices; touching B makes A the
+    // coldest lane, so opening C evicts A and (on the baseline) clears the shared slots.
+    let b = lens.open_cold_view(&g, &[33], Some(2), Some(64));
+    lens.open_cold_view(&g, &[0], Some(2), Some(64)); // overlaps B on karate
+    let hb = lens.handle_of(b).unwrap();
+    lens.switch_warm(hb).unwrap();
     lens.open_cold_view(&g, &[16], Some(1), Some(64)); // forces one eviction
     let rev = g.revision();
     let survivors: Vec<(u64, Vec<u32>)> =
