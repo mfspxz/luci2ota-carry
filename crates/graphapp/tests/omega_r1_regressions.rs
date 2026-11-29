@@ -117,3 +117,21 @@ fn stale_lane_handle_is_rejected_after_eviction() {
     lens.invalidate_for_revision(g.revision() + 1);
     assert_eq!(lens.switch_warm(h), None);
 }
+
+/// On a truncated active set the reported residual mass must bound the true L1 error
+/// against the dense oracle (the property the original projected-CG clamp invalidated).
+#[test]
+fn truncated_active_set_residual_bounds_true_l1_error() {
+    let g = WeightedCsr::synth_sbm(10, 25, 6, 1, 555);
+    let n = g.num_nodes() as usize;
+    let mut sc = PprScratch::with_capacity(n);
+    let r = local_push_ppr_active_set(&g, &[77], 0.05, 1e-3, Budget::steps(50_000), &mut sc).unwrap();
+    let exact = exact_ppr_power_iter(&g, &[77], 0.05, 1e-14, 100_000);
+    let err = l1(&dense(&r.value, n), &exact);
+    assert!(r.value.residual_mass > 0.0, "test must exercise a truncated solution");
+    assert!(
+        err <= r.value.residual_mass + 1e-9,
+        "true L1 error {err} exceeds reported residual {}",
+        r.value.residual_mass
+    );
+}

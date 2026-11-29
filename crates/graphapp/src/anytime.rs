@@ -820,7 +820,9 @@ impl PprSession {
 ///
 /// Solving `M_SS x_S = s_S`, setting `p[u] = α D_uu x_u` on `S`, and boundary
 /// residual `r[v] = (1 - α) Σ_{u∈S} W_{uv} x_u` on `∂S` yields exact
-/// probability conservation `Σ p + Σ r = 1` up to solver tolerance.
+/// probability conservation `Σ p + Σ r = 1` up to solver tolerance (derivation:
+/// summing the equations over `S` gives `α Σ_S D x + (1-α) Σ_{u∈S,v∉S} W_uv x_u = 1 - Σ r_cg`,
+/// so the boundary term `(1-α) Σ W x` IS the L1 error bound of the truncated solution).
 pub fn local_push_ppr_active_set(
     graph: &WeightedCsr,
     seeds: &[u32],
@@ -982,7 +984,7 @@ pub fn local_push_ppr_active_set(
                         scratch.r[vi] = 0.0;
                         boundary_list.push(v);
                     }
-                    scratch.r[vi] += alpha * one_m_a * (w as f64) * xu;
+                    scratch.r[vi] += one_m_a * (w as f64) * xu;
                 }
             }
         }
@@ -1017,7 +1019,7 @@ pub fn local_push_ppr_active_set(
         let u = active[i];
         let ui = u as usize;
         scratch.p[ui] = alpha * d_s[i] * x_s[i];
-        scratch.r[ui] = alpha * r_cg.get(i).copied().unwrap_or(0.0);
+        scratch.r[ui] = r_cg.get(i).copied().unwrap_or(0.0);
     }
 
     Ok(finalize_ppr_from_scratch(
