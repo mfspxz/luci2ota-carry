@@ -38,6 +38,39 @@ pub struct PhaseWork<'a, A: ActorClass, const C: usize> {
     pub drop_returns: &'a mut [Vec<A::Msg>],
 }
 
+/// Reusable scratch buffers for multi-shard parallel delivery, owned by
+/// [`crate::engine::Engine`] so steady-state ticks allocate nothing.
+pub struct DeliveryScratch<M> {
+    /// `buckets[worker * num_shards + dst_shard]` holds `(sender, emit_idx, dst, msg)`.
+    pub(crate) buckets: Vec<Vec<(u32, u32, u32, M)>>,
+    /// Per-destination-shard overflow records `(sender, emit_idx, msg)`.
+    pub(crate) shard_drops: Vec<Vec<(u32, u32, M)>>,
+    /// Cold merge buffer used only when at least one message overflows.
+    pub(crate) merged_drops: Vec<(u32, u32, M)>,
+}
+
+impl<M> DeliveryScratch<M> {
+    pub(crate) fn new() -> Self {
+        DeliveryScratch {
+            buckets: Vec::new(),
+            shard_drops: Vec::new(),
+            merged_drops: Vec::new(),
+        }
+    }
+}
+
+/// Everything the Emit delivery flush needs. Backends that override
+/// [`Backend::deliver_all`] MUST preserve exact canonical delivery order
+/// (ascending sender index, then emission order within each sender) and
+/// exact `drop_returns[sender]` overflow order.
+pub struct DeliverWork<'a, M: Copy + Send, const C: usize> {
+    pub outboxes: &'a mut [Outbox<M>],
+    pub mailboxes: &'a mut [Mailbox<M, C>],
+    pub headers: &'a mut [MailboxHeader],
+    pub drop_returns: &'a mut [Vec<M>],
+    pub scratch: &'a mut DeliveryScratch<M>,
+}
+
 /// An execution backend. Implementations partition and schedule;
 /// they do not interpret.
 pub trait Backend {
@@ -45,6 +78,43 @@ pub trait Backend {
     /// Execute Drain → Process → Commit for every actor exactly once.
     /// Returns the total number of messages drained.
     fn run_phase<A: ActorClass, const C: usize>(&self, work: PhaseWork<'_, A, C>) -> u64;
+
+    /// Flush every actor's outbox into destination mailboxes in exact
+    /// canonical `(sender_index, emit_order)` order. Returns the number
+    /// of messages dropped on mailbox overflow during this flush.
+    fn deliver_all<M: Copy + Send, const C: usize>(&self, work: DeliverWork<'_, M, C>) -> u64 {
+        deliver_sequential(work)
+    }
+}
+
+/// Canonical zero-copy sequential delivery: drains each outbox directly
+/// into destination mailboxes in ascending sender-index and emission
+/// order, recording overflows against the sender.
+pub fn deliver_sequential<M: Copy + Send, const C: usize>(work: DeliverWork<'_, M, C>) -> u64 {
+    let mut dropped = 0u64;
+    let outboxes = work.outboxes;
+    let mailboxes = work.mailboxes;
+    let headers = work.headers;
+    let drop_returns = work.drop_returns;
+    for (s, outbox) in outboxes.iter_mut().enumerate() {
+        if outbox.msgs.is_empty() {
+            continue;
+        }
+        for (dst, msg) in outbox.msgs.drain(..) {
+            let d = dst as usize;
+            let header = &mut headers[d];
+            if header.pending() >= C as u64 {
+                header.dropped_overflow += 1;
+                dropped += 1;
+                drop_returns[s].push(msg);
+            } else {
+                let slot = (header.head & header.mask as u64) as usize;
+                header.head += 1;
+                mailboxes[d].put(slot, msg);
+            }
+        }
+    }
+    dropped
 }
 
 /// THE per-actor phase semantics — the single definition every backend
@@ -88,19 +158,21 @@ pub fn process_range<A: ActorClass, const C: usize>(
         let id = start_id + i as u32;
         // Drop returns from the previous flush, in drop order. The
         // vec is taken and restored so its capacity survives.
-        let mut returned = std::mem::take(&mut drop_returns[i]);
-        for msg in returned.drain(..) {
-            class.on_dropped(id, &mut states[i], msg, &env);
+        if !drop_returns[i].is_empty() {
+            let mut returned = std::mem::take(&mut drop_returns[i]);
+            for msg in returned.drain(..) {
+                class.on_dropped(id, &mut states[i], msg, &env);
+            }
+            drop_returns[i] = returned;
         }
-        drop_returns[i] = returned;
         let header = &mut headers[i];
         let snap_head = header.head;
-        let mut n = 0u64;
-        while header.tail < snap_head {
-            let slot = (header.tail & header.mask as u64) as usize;
-            let msg = mailboxes[i]
-                .take(slot)
-                .expect("a claimed mailbox slot must contain a message");
+        let mut tail = header.tail;
+        let mask = header.mask as u64;
+        let n = snap_head - tail;
+        while tail < snap_head {
+            let slot = (tail & mask) as usize;
+            let msg = mailboxes[i].take_claimed(slot);
             let stamp = class.stamp_of(&msg).unwrap_or(Hlc {
                 physical: tick.saturating_sub(1),
                 logical: 0,
@@ -108,9 +180,9 @@ pub fn process_range<A: ActorClass, const C: usize>(
             });
             hlcs[i].update(stamp, tick);
             class.on_message(id, &mut states[i], msg, &env, &mut outboxes[i]);
-            header.tail += 1;
-            n += 1;
+            tail += 1;
         }
+        header.tail = tail;
         class.on_commit(id, &mut states[i], &env, &mut outboxes[i]);
         hlcs[i].tick(tick);
         header.processed += n;
@@ -147,6 +219,11 @@ impl Backend for SequentialBackend {
 /// be one larger) and runs one scoped thread per chunk. Static
 /// assignment, no work stealing — matching the original's variance
 /// profile (§11) and keeping scheduling out of the semantics.
+///
+/// Delivery runs as a deterministic two-phase sharded flush (parallel
+/// sender scatter → parallel disjoint destination-shard deliver),
+/// reproducing exact canonical `(sender_index, emit_order)` delivery
+/// and overflow `drop_returns` order bit-for-bit.
 pub struct ParallelBackend {
     pub workers: usize,
 }
@@ -200,5 +277,139 @@ impl Backend for ParallelBackend {
             }
             handles.into_iter().map(|h| h.join().unwrap()).sum()
         })
+    }
+
+    fn deliver_all<M: Copy + Send, const C: usize>(&self, work: DeliverWork<'_, M, C>) -> u64 {
+        let n = work.headers.len();
+        if self.workers <= 1 || n < 2 {
+            return deliver_sequential(work);
+        }
+        let w = self.workers.min(n);
+        let s_chunk = n.div_ceil(w);
+        let d_chunk = n.div_ceil(w);
+        let actual_w = n.div_ceil(s_chunk);
+        let actual_d = n.div_ceil(d_chunk);
+        if actual_w <= 1 || actual_d <= 1 {
+            return deliver_sequential(work);
+        }
+
+        let scratch = work.scratch;
+        let needed_buckets = actual_w * actual_d;
+        if scratch.buckets.len() != needed_buckets {
+            scratch.buckets.resize_with(needed_buckets, Vec::new);
+        }
+        if scratch.shard_drops.len() != actual_d {
+            scratch.shard_drops.resize_with(actual_d, Vec::new);
+        }
+
+        // Phase A: parallel sender scatter into worker-private destination buckets.
+        // Preserves strictly ascending (sender_id, emit_idx) within every bucket.
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(actual_w);
+            for (w_idx, (out_chunk, row)) in work
+                .outboxes
+                .chunks_mut(s_chunk)
+                .zip(scratch.buckets.chunks_mut(actual_d))
+                .enumerate()
+            {
+                let start_s = (w_idx * s_chunk) as u32;
+                handles.push(scope.spawn(move || {
+                    for b in row.iter_mut() {
+                        b.clear();
+                    }
+                    for (local_s, outbox) in out_chunk.iter_mut().enumerate() {
+                        if outbox.msgs.is_empty() {
+                            continue;
+                        }
+                        let sender = start_s + local_s as u32;
+                        for (emit_idx, (dst, msg)) in outbox.msgs.drain(..).enumerate() {
+                            let d_shard = if actual_d == 2 {
+                                usize::from((dst as usize) >= d_chunk)
+                            } else {
+                                (dst as usize) / d_chunk
+                            };
+                            row[d_shard].push((sender, emit_idx as u32, dst, msg));
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        // Transpose Vec headers (zero element copy) from row-major [w][d] to
+        // column-major [d][w] so each destination shard exclusively owns its
+        // input buckets (requiring only `M: Send`, never `M: Sync`).
+        type BucketCol<Msg> = Vec<Vec<(u32, u32, u32, Msg)>>;
+        let mut cols: Vec<BucketCol<M>> = (0..actual_d)
+            .map(|d_idx| {
+                (0..actual_w)
+                    .map(|w_idx| std::mem::take(&mut scratch.buckets[w_idx * actual_d + d_idx]))
+                    .collect()
+            })
+            .collect();
+
+        // Phase B: parallel sharded delivery into disjoint destination slices.
+        // Each destination shard drains workers 0..actual_w in ascending order,
+        // reproducing canonical (sender_id, emit_idx) order at every mailbox.
+        let dropped_this_tick: u64 = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(actual_d);
+            for (d_idx, (((my_headers, my_mailboxes), my_drops), my_col)) in work
+                .headers
+                .chunks_mut(d_chunk)
+                .zip(work.mailboxes.chunks_mut(d_chunk))
+                .zip(scratch.shard_drops.iter_mut())
+                .zip(cols.iter_mut())
+                .enumerate()
+            {
+                let d_start = d_idx * d_chunk;
+                handles.push(scope.spawn(move || {
+                    my_drops.clear();
+                    let mut shard_dropped = 0u64;
+                    for bucket in my_col.iter() {
+                        for &(sender, emit_idx, dst, msg) in bucket {
+                            let local = (dst as usize) - d_start;
+                            let header = &mut my_headers[local];
+                            if header.pending() >= C as u64 {
+                                header.dropped_overflow += 1;
+                                shard_dropped += 1;
+                                my_drops.push((sender, emit_idx, msg));
+                            } else {
+                                let slot = (header.head & header.mask as u64) as usize;
+                                header.head += 1;
+                                my_mailboxes[local].put(slot, msg);
+                            }
+                        }
+                    }
+                    shard_dropped
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+
+        // Restore Vec headers into scratch so heap capacities are reused next tick.
+        for (d_idx, mut col) in cols.into_iter().enumerate() {
+            for (w_idx, bucket) in col.drain(..).enumerate() {
+                scratch.buckets[w_idx * actual_d + d_idx] = bucket;
+            }
+        }
+
+        // Phase C (cold path): restore exact canonical drop_returns[sender] order
+        // if any message overflowed across any shard.
+        if dropped_this_tick > 0 {
+            scratch.merged_drops.clear();
+            for sd in &mut scratch.shard_drops {
+                scratch.merged_drops.append(sd);
+            }
+            scratch
+                .merged_drops
+                .sort_unstable_by_key(|&(sender, emit_idx, _)| (sender, emit_idx));
+            for (sender, _, msg) in scratch.merged_drops.drain(..) {
+                work.drop_returns[sender as usize].push(msg);
+            }
+        }
+
+        dropped_this_tick
     }
 }

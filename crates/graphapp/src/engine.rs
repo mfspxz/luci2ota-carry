@@ -4,10 +4,11 @@
 //! the per-actor phase work is partitioned across threads; it cannot
 //! change ordering, delivery, or journal semantics.
 
-use crate::backend::{Backend, PhaseWork};
+use crate::backend::{Backend, DeliverWork, DeliveryScratch, PhaseWork};
 use crate::hlc::Hlc;
 use crate::journal::JournalRecord;
 use crate::util::mix;
+use std::mem::MaybeUninit;
 
 /// Per-tick environment handed to hooks. Deliberately minimal: the tick
 /// index is the one piece of global context classes legitimately need
@@ -149,22 +150,34 @@ impl MailboxHeader {
 }
 
 /// One actor's ring mailbox: `C` slots, indexed `(cursor & mask)`.
-/// A slot is `Some` from delivery until the owner drains it — claimed
+/// Uses `[MaybeUninit<M>; C]` (matching the spec's `C * size_of::<M>()`
+/// footprint with zero `Option` tag overhead). A slot is initialized
+/// iff its ring index lies in `[header.tail, header.head)`; claimed
 /// slots are never overwritten (the §5 deviation: drop + count instead
-/// of the pseudocode's silent ring overwrite).
+/// of silent ring overwrite).
 pub struct Mailbox<M: Copy, const C: usize> {
-    slots: [Option<M>; C],
+    slots: [MaybeUninit<M>; C],
 }
 
 impl<M: Copy, const C: usize> Mailbox<M, C> {
     fn new() -> Self {
-        Mailbox { slots: [None; C] }
+        Mailbox {
+            slots: [MaybeUninit::uninit(); C],
+        }
     }
+    #[inline]
     pub(crate) fn put(&mut self, slot: usize, msg: M) {
-        self.slots[slot] = Some(msg);
+        self.slots[slot] = MaybeUninit::new(msg);
     }
-    pub(crate) fn take(&mut self, slot: usize) -> Option<M> {
-        self.slots[slot].take()
+    /// Read a slot known to have been written by [`Mailbox::put`] while
+    /// `header.tail < snap_head <= header.head`.
+    #[inline]
+    pub(crate) fn take_claimed(&mut self, slot: usize) -> M {
+        // SAFETY: Every caller writes `slot` via `put` strictly before
+        // incrementing `header.head`, and `process_range` calls
+        // `take_claimed` strictly while `tail < snap_head <= head`.
+        // `M: Copy` requires no drop tracking.
+        unsafe { self.slots[slot].assume_init() }
     }
 }
 
@@ -180,7 +193,7 @@ pub struct Engine<A: ActorClass, B: Backend, const C: usize> {
     mailboxes: Vec<Mailbox<A::Msg, C>>,
     headers: Vec<MailboxHeader>,
     outboxes: Vec<Outbox<A::Msg>>,
-    scratch: Vec<(u32, A::Msg)>,
+    delivery_scratch: DeliveryScratch<A::Msg>,
     hlcs: Vec<Hlc>,
     journal: Vec<JournalRecord>,
     processed_total: u64,
@@ -214,7 +227,7 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
             mailboxes: (0..n).map(|_| Mailbox::new()).collect(),
             headers: (0..n).map(|_| MailboxHeader::new(C)).collect(),
             outboxes: (0..n).map(|_| Outbox::new()).collect(),
-            scratch: Vec::new(),
+            delivery_scratch: DeliveryScratch::new(),
             hlcs: (0..n).map(|i| Hlc::new(i)).collect(),
             journal: Vec::new(),
             processed_total: 0,
@@ -273,26 +286,20 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
         true
     }
 
-    /// Flush every outbox in sender-index order — the canonical,
-    /// backend-independent delivery order that makes runs bit-for-bit
-    /// reproducible at any thread count. Outbox buffers are drained,
-    /// not replaced, so their capacity is retained across ticks:
-    /// steady-state ticking allocates nothing per message. A message
-    /// dropped on overflow is additionally recorded against its sender
-    /// in `drop_returns`, to be handed back via
-    /// [`ActorClass::on_dropped`] at the sender's next phase.
+    /// Flush every outbox in canonical `(sender_index, emit_order)` order
+    /// via the configured backend. Outbox and scratch buffers retain
+    /// capacity across ticks so steady-state ticking allocates nothing
+    /// per message. Overflows are recorded in `drop_returns[sender]` in
+    /// exact emission order for [`ActorClass::on_dropped`].
     fn deliver_all(&mut self) {
-        for s in 0..self.states.len() {
-            let (scratch, outboxes) = (&mut self.scratch, &mut self.outboxes);
-            scratch.extend(outboxes[s].msgs.drain(..));
-            let mut msgs = std::mem::take(&mut self.scratch);
-            for (dst, msg) in msgs.drain(..) {
-                if !self.deliver(dst, msg) {
-                    self.drop_returns[s].push(msg);
-                }
-            }
-            self.scratch = msgs; // empty again, capacity retained
-        }
+        let work = DeliverWork {
+            outboxes: &mut self.outboxes,
+            mailboxes: &mut self.mailboxes,
+            headers: &mut self.headers,
+            drop_returns: &mut self.drop_returns,
+            scratch: &mut self.delivery_scratch,
+        };
+        self.dropped_total += self.backend.deliver_all(work);
     }
 
     /// Host → actor injection (spec §5 leaves the mechanism open; ours

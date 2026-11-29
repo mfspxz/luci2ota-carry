@@ -38,9 +38,12 @@
 //! semantic equivalence to the spec, measured honestly on CPU —
 //! nothing about the original's rates.
 
+pub mod anytime;
 pub mod backend;
 pub mod classes;
+pub mod csr;
 pub mod engine;
+pub mod focal;
 pub mod hlc;
 pub mod journal;
 pub mod merge;
@@ -48,8 +51,20 @@ pub mod selfcorrect;
 pub mod sha256;
 pub mod util;
 
-pub use backend::{Backend, ParallelBackend, SequentialBackend};
+pub use anytime::{
+    anytime_landmark_astar, anytime_tsp_2opt, anytime_tsp_multistart, beam_search_paths,
+    local_push_ppr, tour_cost, ucb1_rollout_rank, AnytimeResult, ArmEstimate, BeamConfig, Budget,
+    LandmarkIndex, LocalPprResult, PathSolution, RankedPath, TspSolution,
+};
+pub use backend::{
+    Backend, DeliverWork, DeliveryScratch, ParallelBackend, SequentialBackend,
+};
+pub use csr::WeightedCsr;
 pub use engine::{ActorClass, Engine, Env, Mailbox, MailboxHeader, Outbox};
+pub use focal::{
+    FocalLens, FocalLensConfig, FocalSubgraph, LaneOverlap, QuotientSketch, SeamEdge, SuperEdge,
+    SuperNode,
+};
 pub use merge::{
     application_message, Conflict, DecisionRecord, EvidenceClass, EvidenceRef, Governor,
     GovernorPolicy, GraphSnapshot, LoserDisposition, MergeEvent, MergeJournal, MergeKind,
