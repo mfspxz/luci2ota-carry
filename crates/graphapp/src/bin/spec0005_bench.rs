@@ -311,15 +311,18 @@ fn main() {
         };
         let g_ms = t_g.elapsed().as_secs_f64() * 1e3;
 
+        let trials = if n >= 1_000_000 { 5usize } else { 11usize };
+        let e_per_run = (g.num_edges() as u64) * ticks;
         let mut pr_scalar = DensePullPageRank::new(&g, 0.85);
-        let t_s = Instant::now();
-        let e_s = pr_scalar.run_scalar(&g, ticks);
-        let dt_s = t_s.elapsed().as_secs_f64();
-
+        let st_s = measure_samples(trials, |_| {
+            pr_scalar = DensePullPageRank::new(&g, 0.85);
+            black_box(pr_scalar.run_scalar(&g, ticks));
+        });
         let mut pr_p2 = DensePullPageRank::new(&g, 0.85);
-        let t_p2 = Instant::now();
-        let e_p2 = pr_p2.run_parallel_simd(&g, ticks, 2);
-        let dt_p2 = t_p2.elapsed().as_secs_f64();
+        let st_p2 = measure_samples(trials, |_| {
+            pr_p2 = DensePullPageRank::new(&g, 0.85);
+            black_box(pr_p2.run_parallel_simd(&g, ticks, 2));
+        });
 
         let max_diff = pr_scalar
             .ranks()
@@ -329,13 +332,16 @@ fn main() {
             .fold(0.0f32, f32::max);
 
         println!(
-            "  {:<14} N={:<7} E={:<8} build={:6.1}ms | scalar={:6.1}M edges/s | simd-2w={:6.1}M edges/s | max_diff={:.1e} ram={:.1}MB",
+            "  {:<14} N={:<7} E={:<8} trials={:<2} build={:6.1}ms | scalar(p50={:5.1}M p95={:5.1}M/s) | simd-2w(p50={:5.1}M p95={:5.1}M/s) | max_diff={:.1e} ram={:.1}MB",
             label,
             n,
             g.num_edges(),
+            trials,
             g_ms,
-            e_s as f64 / dt_s / 1e6,
-            e_p2 as f64 / dt_p2 / 1e6,
+            e_per_run as f64 / (st_s.p50_ns.max(1.0) * 1e-9) / 1e6,
+            e_per_run as f64 / (st_s.p95_ns.max(1.0) * 1e-9) / 1e6,
+            e_per_run as f64 / (st_p2.p50_ns.max(1.0) * 1e-9) / 1e6,
+            e_per_run as f64 / (st_p2.p95_ns.max(1.0) * 1e-9) / 1e6,
             max_diff,
             g.bytes_footprint() as f64 / (1024.0 * 1024.0)
         );
@@ -347,29 +353,19 @@ fn main() {
     // ---------------------------------------------------------------------
     println!("--- [4] Adaptive Frontier BFS (Push vs Pull vs Direction-Switching, 100k-node skewed) ---");
     let g_skew = WeightedCsr::synth_skewed_hubs(100_000, 10, 8, 909);
-    let t_push = Instant::now();
-    let r_push = bfs_push_only(&g_skew, 0);
-    let ms_push = t_push.elapsed().as_secs_f64() * 1e3;
-
-    let t_pull = Instant::now();
-    let r_pull = bfs_pull_only(&g_skew, 0);
-    let ms_pull = t_pull.elapsed().as_secs_f64() * 1e3;
-
-    let t_adap = Instant::now();
-    let r_adap = bfs_adaptive(&g_skew, 0);
-    let ms_adap = t_adap.elapsed().as_secs_f64() * 1e3;
+    let mut r_push = bfs_push_only(&g_skew, 0);
+    let st_push = measure_samples(15, |_| { r_push = black_box(bfs_push_only(&g_skew, 0)); });
+    let mut r_pull = bfs_pull_only(&g_skew, 0);
+    let st_pull = measure_samples(15, |_| { r_pull = black_box(bfs_pull_only(&g_skew, 0)); });
+    let mut r_adap = bfs_adaptive(&g_skew, 0);
+    let st_adap = measure_samples(15, |_| { r_adap = black_box(bfs_adaptive(&g_skew, 0)); });
     assert_eq!(r_push.dist, r_pull.dist);
     assert_eq!(r_push.dist, r_adap.dist);
     println!(
-        "  push-only: {:.2} ms ({} edge_checks) | pull-only: {:.2} ms ({} edge_checks) | adaptive: {:.2} ms ({} edge_checks, push={} pull={}) [exact dist match]",
-        ms_push,
-        r_push.edge_checks,
-        ms_pull,
-        r_pull.edge_checks,
-        ms_adap,
-        r_adap.edge_checks,
-        r_adap.push_levels,
-        r_adap.pull_levels
+        "  15-trial p50(p95): push={:.2}({:.2})ms [{} chk] | pull={:.2}({:.2})ms [{} chk] | adaptive={:.2}({:.2})ms [{} chk, push={} pull={}]",
+        st_push.p50_ns / 1e6, st_push.p95_ns / 1e6, r_push.edge_checks,
+        st_pull.p50_ns / 1e6, st_pull.p95_ns / 1e6, r_pull.edge_checks,
+        st_adap.p50_ns / 1e6, st_adap.p95_ns / 1e6, r_adap.edge_checks, r_adap.push_levels, r_adap.pull_levels
     );
     println!();
 
@@ -378,17 +374,15 @@ fn main() {
     // ---------------------------------------------------------------------
     println!("--- [5] Block Commitment Crossover (N=100,000 states, block_size=64: SHA-256 vs BLAKE3) ---");
     let mut states: Vec<u64> = (0..100_000u64).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
-    let t_fs = Instant::now();
-    let _ = black_box(full_state_hash(&states, HashAlg::Sha256));
-    let full_sha_us = t_fs.elapsed().as_secs_f64() * 1e6;
-    let t_fb = Instant::now();
-    let _ = black_box(full_state_hash(&states, HashAlg::Blake3));
-    let full_b3_us = t_fb.elapsed().as_secs_f64() * 1e6;
+    let st_fs = measure_samples(25, |_| { black_box(full_state_hash(&states, HashAlg::Sha256)); });
+    let st_fb = measure_samples(25, |_| { black_box(full_state_hash(&states, HashAlg::Blake3)); });
+    let full_sha_us = st_fs.p50_ns / 1e3;
+    let full_b3_us = st_fb.p50_ns / 1e3;
     println!(
-        "  full-state linear hash: SHA-256={:.1} us | BLAKE3={:.1} us ({:.2}x faster)",
-        full_sha_us,
-        full_b3_us,
-        full_sha_us / full_b3_us
+        "  full-state linear hash (25-trial p50/p95): SHA-256={:.1}/{:.1} us | BLAKE3={:.1}/{:.1} us ({:.2}x faster)",
+        full_sha_us, st_fs.p95_ns / 1e3,
+        full_b3_us, st_fb.p95_ns / 1e3,
+        full_sha_us / full_b3_us.max(0.01)
     );
 
     let mut cm_sha = BlockCommitment::build_full(&states, 64, HashAlg::Sha256);
@@ -396,26 +390,26 @@ fn main() {
     for &dirty_cnt in &[1usize, 10, 100, 1_000, 10_000, 50_000] {
         let step = (100_000 / dirty_cnt).max(1);
         let dirty: Vec<usize> = (0..dirty_cnt).map(|k| (k * step) % 100_000).collect();
-        for &idx in &dirty {
-            states[idx] = states[idx].wrapping_add(1);
-        }
-        let t1 = Instant::now();
-        let st_sha = cm_sha.update_dirty_indices(&states, &dirty);
-        let us_sha = t1.elapsed().as_secs_f64() * 1e6;
-
-        let t2 = Instant::now();
-        let st_b3 = cm_b3.update_dirty_indices(&states, &dirty);
-        let us_b3 = t2.elapsed().as_secs_f64() * 1e6;
+        let mut st_sha_rep = Default::default();
+        let m_sha = measure_samples(25, |_| {
+            for &idx in &dirty { states[idx] = states[idx].wrapping_add(1); }
+            st_sha_rep = cm_sha.update_dirty_indices(&states, &dirty);
+        });
+        let mut st_b3_rep = Default::default();
+        let m_b3 = measure_samples(25, |_| {
+            for &idx in &dirty { states[idx] = states[idx].wrapping_add(1); }
+            st_b3_rep = cm_b3.update_dirty_indices(&states, &dirty);
+        });
+        let us_sha = m_sha.p50_ns / 1e3;
+        let us_b3 = m_b3.p50_ns / 1e3;
 
         println!(
-            "  dirty={:<6} ({:5.2}%): SHA256-incr={:7.1} us ({:4} blocks) | BLAKE3-incr={:7.1} us ({:4} hashes) | vs full-B3={:.2}x",
+            "  dirty={:<6} ({:5.2}%): SHA256 p50={:7.1}us p95={:7.1}us ({:4} blk) | BLAKE3 p50={:7.1}us p95={:7.1}us ({:4} h) | vs full-B3={:.2}x",
             dirty_cnt,
             100.0 * dirty_cnt as f64 / 100_000.0,
-            us_sha,
-            st_sha.dirty_blocks,
-            us_b3,
-            st_b3.hashes_computed,
-            full_b3_us / us_b3.max(0.1)
+            us_sha, m_sha.p95_ns / 1e3, st_sha_rep.dirty_blocks,
+            us_b3, m_b3.p95_ns / 1e3, st_b3_rep.hashes_computed,
+            full_b3_us / us_b3.max(0.05)
         );
     }
     println!();
@@ -450,9 +444,11 @@ fn main() {
     let oracle_top10: Vec<usize> = exact_scores.iter().take(10).map(|&(i, _)| i).collect();
 
     for &dim in &[32usize, 64, 128, 256] {
-        let t_enc = Instant::now();
-        let vecs: Vec<_> = docs.iter().map(|d| enc.encode_fixed(d, dim)).collect();
-        let enc_ns = t_enc.elapsed().as_nanos() as f64 / docs.len() as f64;
+        let mut vecs = Vec::new();
+        let m_enc = measure_samples(25, |_| {
+            vecs = black_box(docs.iter().map(|d| enc.encode_fixed(d, dim)).collect());
+        });
+        let enc_ns = m_enc.p50_ns / docs.len() as f64;
         let i8s: Vec<_> = vecs.iter().map(AdaptiveEncoder::quantize_int8).collect();
         let bins: Vec<_> = vecs.iter().map(AdaptiveEncoder::quantize_binary).collect();
 

@@ -15,7 +15,7 @@
 //!    Watts-Strogatz canopy mesh and real-world Zachary Karate Club.
 
 use graphapp::util::Rng;
-use graphapp::{
+use graphapp::{DanglingMode, DensePullPageRank, 
     exact_ppr_power_iter, exact_shortest_path_avoiding, local_push_ppr_with_scratch,
     verify_ppr_residual_bound, Budget, DzigPageRank, EdgeMutation, PprScratch,
     VeilSolver, WeightedCsr,
@@ -32,7 +32,101 @@ fn quantiles(samples: &mut [f64]) -> (f64, f64, f64, f64) {
     (mean, at(0.50), at(0.95), at(0.99))
 }
 
+
+fn run_graphbolt_adj_mode(args: &[String]) {
+    // args: --graphbolt-adj <adj_path> <stream_path> <batch_size> <max_iters> <delta_eps> [ranks_out]
+    let adj_path = &args[2];
+    let stream_path = &args[3];
+    let batch_sz: usize = args[4].parse().unwrap();
+    let max_iters: u32 = args[5].parse().unwrap();
+    let delta_eps: f64 = args[6].parse().unwrap();
+    let ranks_out = args.get(7);
+
+    let raw = std::fs::read_to_string(adj_path).unwrap();
+    let mut lines = raw.lines();
+    assert_eq!(lines.next().unwrap().trim(), "AdjacencyGraph");
+    let n: usize = lines.next().unwrap().trim().parse().unwrap();
+    let m: usize = lines.next().unwrap().trim().parse().unwrap();
+    let mut offsets = Vec::with_capacity(n + 1);
+    for _ in 0..n {
+        offsets.push(lines.next().unwrap().trim().parse::<usize>().unwrap());
+    }
+    offsets.push(m);
+    let mut targets = Vec::with_capacity(m);
+    for _ in 0..m {
+        targets.push(lines.next().unwrap().trim().parse::<u32>().unwrap());
+    }
+    let mut edges = Vec::with_capacity(m);
+    for u in 0..n {
+        for &v in &targets[offsets[u]..offsets[u + 1]] {
+            edges.push((u as u32, v));
+        }
+    }
+
+    let stream_raw = std::fs::read_to_string(stream_path).unwrap();
+    let mut mutations = Vec::with_capacity(batch_sz);
+    for line in stream_raw.lines().take(batch_sz) {
+        let mut it = line.split_whitespace();
+        let op = it.next().unwrap();
+        let u: u32 = it.next().unwrap().parse().unwrap();
+        let v: u32 = it.next().unwrap().parse().unwrap();
+        match op {
+            "a" => mutations.push(EdgeMutation::Insert(u, v)),
+            "d" => mutations.push(EdgeMutation::Delete(u, v)),
+            _ => panic!("unknown stream op {op}"),
+        }
+    }
+
+    // Measure initial PageRank (DanglingMode::Leaky matches GraphBolt PageRank.C N-scaled formula!)
+    let t_init = Instant::now();
+    let mut dz = DzigPageRank::new_with_mode(n, &edges, 0.85, DanglingMode::Leaky, delta_eps, max_iters);
+    let init_s = t_init.elapsed().as_secs_f64();
+
+    // Measure incremental batch update
+    let t_batch = Instant::now();
+    let st = dz.apply_batch(&mutations, delta_eps, max_iters);
+    let batch_s = t_batch.elapsed().as_secs_f64();
+
+    // Also measure DensePullPageRank (2w) from scratch on post-batch graph
+    let mut post_edges = edges;
+    for &mu in &mutations {
+        match mu {
+            EdgeMutation::Insert(u, v) => post_edges.push((u, v)),
+            EdgeMutation::Delete(u, v) => {
+                if let Some(p) = post_edges.iter().position(|&x| x == (u, v)) {
+                    post_edges.swap_remove(p);
+                }
+            }
+        }
+    }
+    let w_edges: Vec<(u32, u32, f32)> = post_edges.iter().map(|&(u, v)| (u, v, 1.0)).collect();
+    let csr = WeightedCsr::from_weighted_edges(n as u32, &w_edges, vec![0; n], vec![1.0; n]);
+    let t_dp = Instant::now();
+    let mut dp = DensePullPageRank::new(&csr, 0.85).with_dangling_mode(DanglingMode::Leaky);
+    dp.run_parallel_simd(&csr, max_iters as u64, 2);
+    let dp_s = t_dp.elapsed().as_secs_f64();
+
+    if let Some(out_p) = ranks_out {
+        use std::io::Write;
+        let mut f = std::fs::File::create(out_p).unwrap();
+        for (i, &r) in dz.ranks().iter().enumerate() {
+            writeln!(f, "{i} {:.9}", r * n as f64).unwrap();
+        }
+    }
+
+    println!(
+        r#"{{"n":{},"m":{},"batch":{},"init_s":{:.6},"inc_batch_s":{:.6},"dense_2w_s":{:.6},"inc_iters":{},"inc_edges":{}}}"#,
+        n, m, mutations.len(), init_s, batch_s, dp_s, st.iterations, st.edges_processed
+    );
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--graphbolt-adj") {
+        run_graphbolt_adj_mode(&args);
+        return;
+    }
+
     println!("=== GraphApp Research & Mathematical Verification Benchmark (>=100 trials) ===\n");
 
     // ---------------------------------------------------------------------

@@ -299,7 +299,7 @@ fn pull_range(
     use_simd: bool,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if use_simd && std::arch::is_x86_feature_detected!("avx2") {
+    if use_simd && contrib.len() >= 16_384 && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 detected at runtime; all source indices are valid CSR vertices < contrib.len().
         unsafe {
             pull_range_avx2(

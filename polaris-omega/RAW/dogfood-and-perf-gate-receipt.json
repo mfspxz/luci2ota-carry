@@ -1,0 +1,66 @@
+{
+  "status": "PROVEN",
+  "git_head": "b28f8452c114eec79219448aad899d0dcdad9bad",
+  "dogfood_ingested_and_verified_boxes": 20,
+  "dogfood_entity_graph_nodes": 4,
+  "dogfood_entity_graph_edges": 42,
+  "babel_metamorphic_checks": 882,
+  "babel_mutant_kill_rate": 1.0,
+  "zero_plaintext_disk_scan": "PASS",
+  "perf_regression_gates": [
+    {
+      "gate": "focal_warm_switch_p50_ns <= 250",
+      "measured": 33.0,
+      "threshold": 250.0,
+      "passed": true
+    },
+    {
+      "gate": "activeset_pcg_p50_us <= 1500 (no REG-PCG-253X)",
+      "measured": 285.6,
+      "threshold": 1500.0,
+      "passed": true
+    },
+    {
+      "gate": "acl_ppr_p50_us <= 500",
+      "measured": 145.9,
+      "threshold": 500.0,
+      "passed": true
+    },
+    {
+      "gate": "dense_100k_2w_beats_scalar",
+      "measured": 720.5,
+      "threshold": 414.1,
+      "passed": true
+    },
+    {
+      "gate": "blake3_dirty1_p50_us <= 50",
+      "measured": 3.9,
+      "threshold": 50.0,
+      "passed": true
+    },
+    {
+      "gate": "graphbolt_vs_graphapp_batch1_max_diff <= 0.002",
+      "measured": 0.000141,
+      "threshold": 0.002,
+      "passed": true
+    },
+    {
+      "gate": "graphbolt_vs_graphapp_batch10_max_diff <= 0.002",
+      "measured": 0.000149,
+      "threshold": 0.002,
+      "passed": true
+    },
+    {
+      "gate": "graphbolt_vs_graphapp_batch100_max_diff <= 0.002",
+      "measured": 0.000224,
+      "threshold": 0.002,
+      "passed": true
+    },
+    {
+      "gate": "graphbolt_vs_graphapp_batch1000_max_diff <= 0.002",
+      "measured": 0.000277,
+      "threshold": 0.002,
+      "passed": true
+    }
+  ]
+}

@@ -1,0 +1,191 @@
+{
+  "upstream_repo": "pdclab/graphbolt",
+  "upstream_commit": "7c2792cc77d59b9722288ded8c3c62f6a9a87fc7",
+  "graphbolt_binary_sha256": "fad67b9cadf7c59b8e802249e12a4b10d032016c8b1ce7d0b63da1707e4d9294",
+  "graph_nodes": 25000,
+  "graph_edges": 250000,
+  "max_iters": 30,
+  "trials_per_point": 7,
+  "results": [
+    {
+      "batch_size": 1,
+      "graphbolt_cpp_1w_init": {
+        "p50_ms": 23.626,
+        "p95_ms": 26.175,
+        "mean_ms": 24.014
+      },
+      "graphbolt_cpp_1w_batch": {
+        "p50_ms": 9.227,
+        "p95_ms": 11.177,
+        "mean_ms": 9.734
+      },
+      "graphbolt_cpp_2w_init": {
+        "p50_ms": 32.85,
+        "p95_ms": 48.049,
+        "mean_ms": 35.472
+      },
+      "graphbolt_cpp_2w_batch": {
+        "p50_ms": 13.018,
+        "p95_ms": 24.79,
+        "mean_ms": 14.663
+      },
+      "graphapp_rust_init": {
+        "p50_ms": 13.292,
+        "p95_ms": 16.002,
+        "mean_ms": 13.478
+      },
+      "graphapp_dzig_tight_batch": {
+        "p50_ms": 1.991,
+        "p95_ms": 4.0,
+        "mean_ms": 2.514
+      },
+      "graphapp_dzig_1e7_batch": {
+        "p50_ms": 0.143,
+        "p95_ms": 0.165,
+        "mean_ms": 0.123
+      },
+      "graphapp_dense_pull_2w_full": {
+        "p50_ms": 18.575,
+        "p95_ms": 20.66,
+        "mean_ms": 18.847
+      },
+      "n_scaled_rank_max_abs_diff": 0.000141,
+      "n_scaled_rank_mean_abs_diff": 3.57e-05
+    },
+    {
+      "batch_size": 10,
+      "graphbolt_cpp_1w_init": {
+        "p50_ms": 22.964,
+        "p95_ms": 25.256,
+        "mean_ms": 23.413
+      },
+      "graphbolt_cpp_1w_batch": {
+        "p50_ms": 13.3,
+        "p95_ms": 16.002,
+        "mean_ms": 13.169
+      },
+      "graphbolt_cpp_2w_init": {
+        "p50_ms": 31.849,
+        "p95_ms": 32.9,
+        "mean_ms": 31.872
+      },
+      "graphbolt_cpp_2w_batch": {
+        "p50_ms": 16.69,
+        "p95_ms": 17.693,
+        "mean_ms": 16.775
+      },
+      "graphapp_rust_init": {
+        "p50_ms": 12.078,
+        "p95_ms": 12.628,
+        "mean_ms": 11.722
+      },
+      "graphapp_dzig_tight_batch": {
+        "p50_ms": 5.702,
+        "p95_ms": 8.001,
+        "mean_ms": 5.967
+      },
+      "graphapp_dzig_1e7_batch": {
+        "p50_ms": 0.33,
+        "p95_ms": 0.349,
+        "mean_ms": 0.326
+      },
+      "graphapp_dense_pull_2w_full": {
+        "p50_ms": 18.64,
+        "p95_ms": 19.947,
+        "mean_ms": 18.544
+      },
+      "n_scaled_rank_max_abs_diff": 0.000149,
+      "n_scaled_rank_mean_abs_diff": 3.57e-05
+    },
+    {
+      "batch_size": 100,
+      "graphbolt_cpp_1w_init": {
+        "p50_ms": 23.709,
+        "p95_ms": 25.177,
+        "mean_ms": 23.643
+      },
+      "graphbolt_cpp_1w_batch": {
+        "p50_ms": 15.511,
+        "p95_ms": 17.944,
+        "mean_ms": 15.68
+      },
+      "graphbolt_cpp_2w_init": {
+        "p50_ms": 31.899,
+        "p95_ms": 32.434,
+        "mean_ms": 31.742
+      },
+      "graphbolt_cpp_2w_batch": {
+        "p50_ms": 21.032,
+        "p95_ms": 22.768,
+        "mean_ms": 21.299
+      },
+      "graphapp_rust_init": {
+        "p50_ms": 12.725,
+        "p95_ms": 16.743,
+        "mean_ms": 13.156
+      },
+      "graphapp_dzig_tight_batch": {
+        "p50_ms": 12.001,
+        "p95_ms": 15.37,
+        "mean_ms": 12.351
+      },
+      "graphapp_dzig_1e7_batch": {
+        "p50_ms": 0.552,
+        "p95_ms": 0.611,
+        "mean_ms": 0.526
+      },
+      "graphapp_dense_pull_2w_full": {
+        "p50_ms": 18.752,
+        "p95_ms": 21.118,
+        "mean_ms": 19.257
+      },
+      "n_scaled_rank_max_abs_diff": 0.000224,
+      "n_scaled_rank_mean_abs_diff": 5.29e-05
+    },
+    {
+      "batch_size": 1000,
+      "graphbolt_cpp_1w_init": {
+        "p50_ms": 23.699,
+        "p95_ms": 27.472,
+        "mean_ms": 24.517
+      },
+      "graphbolt_cpp_1w_batch": {
+        "p50_ms": 19.346,
+        "p95_ms": 22.089,
+        "mean_ms": 19.475
+      },
+      "graphbolt_cpp_2w_init": {
+        "p50_ms": 32.488,
+        "p95_ms": 35.842,
+        "mean_ms": 32.831
+      },
+      "graphbolt_cpp_2w_batch": {
+        "p50_ms": 26.425,
+        "p95_ms": 36.407,
+        "mean_ms": 27.758
+      },
+      "graphapp_rust_init": {
+        "p50_ms": 12.609,
+        "p95_ms": 13.744,
+        "mean_ms": 12.841
+      },
+      "graphapp_dzig_tight_batch": {
+        "p50_ms": 45.419,
+        "p95_ms": 51.773,
+        "mean_ms": 46.503
+      },
+      "graphapp_dzig_1e7_batch": {
+        "p50_ms": 1.69,
+        "p95_ms": 1.857,
+        "mean_ms": 1.7
+      },
+      "graphapp_dense_pull_2w_full": {
+        "p50_ms": 18.362,
+        "p95_ms": 21.605,
+        "mean_ms": 18.597
+      },
+      "n_scaled_rank_max_abs_diff": 0.000277,
+      "n_scaled_rank_mean_abs_diff": 7.18e-05
+    }
+  ]
+}
