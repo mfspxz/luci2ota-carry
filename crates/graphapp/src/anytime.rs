@@ -122,6 +122,10 @@ impl TspSession {
     /// Initialize with Phase-1 Greedy Nearest-Neighbor (explicitly counted in `init_steps`).
     pub fn new(coords: &[(f64, f64)], start: usize) -> Self {
         let n = coords.len();
+        assert!(
+            coords.iter().all(|&(x, y)| x.is_finite() && y.is_finite()),
+            "TspSession::new requires finite coordinates (NaN/inf would corrupt nearest-neighbour selection)"
+        );
         if n == 0 {
             return TspSession {
                 coords: Vec::new(),
@@ -493,6 +497,8 @@ pub struct PprScratch {
     seen_gen: Vec<u32>,
     in_queue_gen: Vec<u32>,
     in_set_gen: Vec<u32>,
+    act_gen: Vec<u32>,
+    act_idx: Vec<u32>,
     p: Vec<f64>,
     r: Vec<f64>,
     queue: Vec<u32>,
@@ -506,6 +512,8 @@ impl PprScratch {
             seen_gen: vec![0; n],
             in_queue_gen: vec![0; n],
             in_set_gen: vec![0; n],
+            act_gen: vec![0; n],
+            act_idx: vec![0; n],
             p: vec![0.0; n],
             r: vec![0.0; n],
             queue: Vec::with_capacity(1024),
@@ -520,6 +528,8 @@ impl PprScratch {
             self.seen_gen.resize(n, 0);
             self.in_queue_gen.resize(n, 0);
             self.in_set_gen.resize(n, 0);
+            self.act_gen.resize(n, 0);
+            self.act_idx.resize(n, 0);
             self.p.resize(n, 0.0);
             self.r.resize(n, 0.0);
         }
@@ -528,6 +538,7 @@ impl PprScratch {
             self.seen_gen.fill(0);
             self.in_queue_gen.fill(0);
             self.in_set_gen.fill(0);
+            self.act_gen.fill(0);
             self.cur_gen = 1;
         }
         self.queue.clear();
@@ -842,15 +853,15 @@ pub fn local_push_ppr_active_set(
     let mut x_s: Vec<f64> = Vec::with_capacity(256);
     let mut b_s: Vec<f64> = Vec::with_capacity(256);
     let mut d_s: Vec<f64> = Vec::with_capacity(256);
-    let mut local_map: Vec<u32> = vec![u32::MAX; n as usize];
 
     let init_mass = 1.0 / clean_seeds.len() as f64;
     for &s in &clean_seeds {
-        local_map[s as usize] = active.len() as u32;
+        scratch.act_gen[s as usize] = gen;
+        scratch.act_idx[s as usize] = active.len() as u32;
         active.push(s);
         x_s.push(0.0);
         b_s.push(init_mass);
-        d_s.push(graph.out_weight_sum(s).max(1.0));
+        d_s.push(effective_degree(graph, s));
         scratch.touch(s, gen);
     }
 
@@ -881,13 +892,15 @@ pub fn local_push_ppr_active_set(
         for i in 0..m {
             let u = active[i];
             let mut mx = d_s[i] * x_s[i];
+            if graph.out_weight_sum(u) == 0.0 {
+                mx -= one_m_a * x_s[i]; // isolated vertex: unit self-loop
+            }
             let targets = graph.out_targets(u);
             let weights = graph.out_weights(u);
             edge_visits += targets.len() as u64;
             for (&v, &w) in targets.iter().zip(weights.iter()) {
-                let lv = local_map[v as usize];
-                if lv != u32::MAX {
-                    mx -= one_m_a * (w as f64) * x_s[lv as usize];
+                if scratch.act_gen[v as usize] == gen {
+                    mx -= one_m_a * (w as f64) * x_s[scratch.act_idx[v as usize] as usize];
                 }
             }
             r_cg[i] = b_s[i] - mx;
@@ -912,13 +925,15 @@ pub fn local_push_ppr_active_set(
             for i in 0..m {
                 let u = active[i];
                 let mut val = d_s[i] * p_cg[i];
+                if graph.out_weight_sum(u) == 0.0 {
+                    val -= one_m_a * p_cg[i];
+                }
                 let targets = graph.out_targets(u);
                 let weights = graph.out_weights(u);
                 edge_visits += targets.len() as u64;
                 for (&v, &w) in targets.iter().zip(weights.iter()) {
-                    let lv = local_map[v as usize];
-                    if lv != u32::MAX {
-                        val -= one_m_a * (w as f64) * p_cg[lv as usize];
+                    if scratch.act_gen[v as usize] == gen {
+                        val -= one_m_a * (w as f64) * p_cg[scratch.act_idx[v as usize] as usize];
                     }
                 }
                 ap_cg[i] = val;
@@ -930,7 +945,7 @@ pub fn local_push_ppr_active_set(
             let step = rz_old / pap;
             let mut rz_new = 0.0f64;
             for i in 0..m {
-                x_s[i] = (x_s[i] + step * p_cg[i]).max(0.0);
+                x_s[i] += step * p_cg[i];
                 r_cg[i] -= step * ap_cg[i];
                 z_cg[i] = r_cg[i] / d_s[i];
                 rz_new += r_cg[i] * z_cg[i];
@@ -954,7 +969,7 @@ pub fn local_push_ppr_active_set(
             let weights = graph.out_weights(u);
             edge_visits += targets.len() as u64;
             for (&v, &w) in targets.iter().zip(weights.iter()) {
-                if local_map[v as usize] == u32::MAX {
+                if scratch.act_gen[v as usize] != gen {
                     let vi = v as usize;
                     if scratch.seen_gen[vi] != gen {
                         scratch.seen_gen[vi] = gen;
@@ -967,7 +982,7 @@ pub fn local_push_ppr_active_set(
                         scratch.r[vi] = 0.0;
                         boundary_list.push(v);
                     }
-                    scratch.r[vi] += one_m_a * (w as f64) * xu;
+                    scratch.r[vi] += alpha * one_m_a * (w as f64) * xu;
                 }
             }
         }
@@ -976,9 +991,10 @@ pub fn local_push_ppr_active_set(
         for &v in &boundary_list {
             let vi = v as usize;
             scratch.in_queue_gen[vi] = 0;
-            let dv = graph.out_weight_sum(v).max(1.0);
+            let dv = effective_degree(graph, v);
             if scratch.r[vi] / dv >= epsilon {
-                local_map[vi] = active.len() as u32;
+                scratch.act_gen[vi] = gen;
+                scratch.act_idx[vi] = active.len() as u32;
                 active.push(v);
                 x_s.push(0.0);
                 b_s.push(0.0);
@@ -1001,7 +1017,7 @@ pub fn local_push_ppr_active_set(
         let u = active[i];
         let ui = u as usize;
         scratch.p[ui] = alpha * d_s[i] * x_s[i];
-        scratch.r[ui] = r_cg.get(i).copied().unwrap_or(0.0).max(0.0);
+        scratch.r[ui] = alpha * r_cg.get(i).copied().unwrap_or(0.0);
     }
 
     Ok(finalize_ppr_from_scratch(
@@ -1136,6 +1152,14 @@ pub fn exact_ppr_power_iter(
     x
 }
 
+/// Out-weight sum of `u`, or `1.0` for an isolated vertex. An isolated vertex is
+/// treated as carrying a unit self-loop, which matches [`exact_ppr_power_iter`]
+/// (dangling mass stays put) and conserves probability mass.
+fn effective_degree(graph: &WeightedCsr, u: u32) -> f64 {
+    let d = graph.out_weight_sum(u);
+    if d == 0.0 { 1.0 } else { d }
+}
+
 fn empty_ppr() -> AnytimeResult<LocalPprResult> {
     AnytimeResult {
         value: LocalPprResult {
@@ -1174,7 +1198,7 @@ fn finalize_ppr_from_scratch(
         let pu = scratch.p[ui];
         let ru = scratch.r[ui];
         probability_mass += pu;
-        residual_mass += ru;
+        residual_mass += ru.abs();
         if pu > 0.0 {
             ranked_nodes.push((u, pu));
             let dw = graph.out_weight_sum(u).max(1e-9);
@@ -1192,6 +1216,7 @@ fn finalize_ppr_from_scratch(
     let mut best_prefix_len = 0usize;
     let mut sweep_edges = 0u64;
 
+    let symmetric = graph.is_symmetric();
     // Zero-BTreeMap sweep cut using `scratch.in_set_gen[v] == gen`!
     for (idx, &(u, _)) in sweep_order.iter().enumerate() {
         let du = graph.out_weight_sum(u);
@@ -1204,9 +1229,22 @@ fn finalize_ppr_from_scratch(
                 continue;
             }
             if scratch.in_set_gen[v as usize] == gen {
-                cut_s -= w as f64;
+                if symmetric {
+                    cut_s -= w as f64; // W = W^T: u->v equals the counted v->u
+                }
             } else {
                 cut_s += w as f64;
+            }
+        }
+        if !symmetric {
+            // Directed cut(S, S̄) = Σ_{a∈S, b∉S} w(a→b): adding u un-cuts every v→u with v∈S.
+            let srcs = graph.in_sources(u);
+            let ws = graph.in_weights(u);
+            sweep_edges += srcs.len() as u64;
+            for (&v, &w) in srcs.iter().zip(ws.iter()) {
+                if v != u && scratch.in_set_gen[v as usize] == gen {
+                    cut_s -= w as f64;
+                }
             }
         }
         scratch.in_set_gen[u as usize] = gen;
