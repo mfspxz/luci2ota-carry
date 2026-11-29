@@ -68,3 +68,48 @@ fn sweep_conductance_on_directed_graph_matches_bruteforce() {
 fn tsp_rejects_nan_coordinates_explicitly() {
     let _ = TspSession::new(&[(0.0, 0.0), (f64::NAN, 1.0), (2.0, 2.0)], 0);
 }
+
+use graphapp::{FocalLens, FocalLensConfig};
+
+fn two_lane_lens() -> (FocalLens, WeightedCsr) {
+    let g = WeightedCsr::karate_club();
+    let cfg = FocalLensConfig { max_warm_lanes: 2, ..FocalLensConfig::default() };
+    (FocalLens::new(cfg), g)
+}
+
+/// ADV-07: evicting a lane that overlaps a survivor must not orphan the survivor's vertices.
+#[test]
+fn eviction_of_overlapping_lane_keeps_survivor_switchable() {
+    let (mut lens, g) = two_lane_lens();
+    lens.open_cold_view(&g, &[0], Some(2), Some(64));
+    lens.open_cold_view(&g, &[33], Some(2), Some(64)); // overlaps lane 0 on karate
+    lens.open_cold_view(&g, &[16], Some(1), Some(64)); // forces one eviction
+    let rev = g.revision();
+    let survivors: Vec<(u64, Vec<u32>)> =
+        lens.warm_lanes().iter().map(|l| (l.lane_id, l.nodes.clone())).collect();
+    assert_eq!(survivors.len(), 2);
+    for (id, nodes) in survivors {
+        for v in nodes {
+            // Overlap vertices may resolve to either surviving lane, but never to a miss.
+            assert!(lens.switch_by_seed(v, rev).is_some(), "vertex {v} of lane {id} orphaned");
+        }
+    }
+}
+
+/// ADV-08B: a handle to an evicted lane must be rejected, not alias the slot's new tenant.
+#[test]
+fn stale_lane_handle_is_rejected_after_eviction() {
+    let (mut lens, g) = two_lane_lens();
+    let a = lens.open_cold_view(&g, &[0], Some(1), Some(64));
+    let handle_a = lens.handle_of(a).unwrap();
+    lens.open_cold_view(&g, &[33], Some(1), Some(64));
+    lens.open_cold_view(&g, &[16], Some(1), Some(64));
+    lens.open_cold_view(&g, &[24], Some(1), Some(64));
+    if lens.handle_of(a).is_none() {
+        assert_eq!(lens.switch_warm(handle_a), None, "stale handle aliased a new lane");
+    }
+    // After a revision bump every pre-bump handle is stale.
+    let h = lens.active_handle().unwrap();
+    lens.invalidate_for_revision(g.revision() + 1);
+    assert_eq!(lens.switch_warm(h), None);
+}

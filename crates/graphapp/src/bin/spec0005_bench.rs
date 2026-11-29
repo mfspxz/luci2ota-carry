@@ -110,8 +110,10 @@ fn main() {
         let seed = (c * 13 % 1_000) * 100 + 3;
         lens.open_cold_view(&sbm100k, &[seed], Some(2), Some(128));
     }
-    let warm_handles: Vec<_> = (0..lens.warm_lanes().len())
-        .map(graphapp::LaneHandle)
+    let warm_handles: Vec<_> = lens
+        .warm_lanes()
+        .iter()
+        .map(|l| lens.handle_of(l.lane_id).expect("warm lane has a handle"))
         .collect();
     let warm_seeds: Vec<u32> = lens.warm_lanes().iter().map(|l| l.seeds[0]).collect();
     let rev = sbm100k.revision();

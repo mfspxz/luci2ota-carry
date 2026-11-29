@@ -23,9 +23,15 @@ use crate::csr::WeightedCsr;
 use crate::sha256::sha256;
 use crate::util::splitmix64;
 
-/// Opaque warm-slot handle returned for `O(1)` nanosecond context switching.
+/// Opaque warm-slot handle for `O(1)` context switching. It pins the slot to the
+/// unique, never-reused `lane_id` it was issued for, so a handle that outlives its
+/// lane (eviction or graph-revision invalidation) is rejected rather than silently
+/// aliasing whichever lane now occupies the slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LaneHandle(pub usize);
+pub struct LaneHandle {
+    slot: usize,
+    lane_id: u64,
+}
 
 /// Compact 32-float L2-normalized structural signature (128 bytes = 2 cache lines).
 pub const SKETCH_DIM: usize = 32;
@@ -1020,7 +1026,7 @@ impl FocalLens {
     }
 
     pub fn active_handle(&self) -> Option<LaneHandle> {
-        self.active_slot.map(LaneHandle)
+        self.active_slot.map(|s| LaneHandle { slot: s, lane_id: self.warm_lanes[s].lane_id })
     }
 
     pub fn active_lane(&self) -> Option<&FocalSubgraph> {
@@ -1035,7 +1041,7 @@ impl FocalLens {
         self.warm_lanes
             .iter()
             .position(|l| l.lane_id == lane_id)
-            .map(LaneHandle)
+            .map(|slot| LaneHandle { slot, lane_id })
     }
 
     pub fn warm_lanes(&self) -> &[FocalSubgraph] {
@@ -1054,11 +1060,14 @@ impl FocalLens {
     /// Zero graph access, zero allocation, just updates active slot and salience.
     #[inline]
     pub fn switch_warm(&mut self, handle: LaneHandle) -> Option<u64> {
-        let lane = self.warm_lanes.get_mut(handle.0)?;
+        let lane = self.warm_lanes.get_mut(handle.slot)?;
+        if lane.lane_id != handle.lane_id {
+            return None; // stale handle: its lane was evicted or invalidated
+        }
         self.tick += 1;
         lane.salience = 1.0;
         lane.last_active_tick = self.tick;
-        self.active_slot = Some(handle.0);
+        self.active_slot = Some(handle.slot);
         Some(lane.lane_id)
     }
 
@@ -1074,7 +1083,8 @@ impl FocalLens {
         if slot == u16::MAX as usize || slot >= self.warm_lanes.len() {
             return None;
         }
-        self.switch_warm(LaneHandle(slot))
+        let lane_id = self.warm_lanes[slot].lane_id;
+        self.switch_warm(LaneHandle { slot, lane_id })
     }
 
     /// **Cold bounded ego-subgraph materialization (full induced edges + seams).**
@@ -1146,6 +1156,15 @@ impl FocalLens {
                 }
             }
             let evicted = std::mem::replace(&mut self.warm_lanes[cold_idx], sub);
+            // ADV-07: vertices shared with a surviving lane were just cleared above;
+            // restore ownership for every surviving lane (most recently active wins).
+            let mut order: Vec<usize> = (0..self.warm_lanes.len()).filter(|&i| i != cold_idx).collect();
+            order.sort_by_key(|&i| self.warm_lanes[i].last_active_tick);
+            for i in order {
+                for &v in &self.warm_lanes[i].nodes {
+                    self.seed_to_slot[v as usize] = i as u16;
+                }
+            }
             let sketch = if full_sketch {
                 QuotientSketch::from_subgraph(graph, &evicted, self.tick)
             } else {
@@ -1216,7 +1235,8 @@ impl FocalLens {
                     }
                 }
                 if let Some((idx, _)) = best_hit {
-                    return self.switch_warm(LaneHandle(idx)).unwrap();
+                    let lane_id = self.warm_lanes[idx].lane_id;
+                    return self.switch_warm(LaneHandle { slot: idx, lane_id }).unwrap();
                 }
             }
         }
