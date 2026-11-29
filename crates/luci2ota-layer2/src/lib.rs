@@ -25,13 +25,11 @@ mod tests {
 
         let go50 = CompiledOntology::compile(&OntologyPreset::Go50 {
             d25: RingExtensionSource::NvidiaAutoOntology(NvidiaAutoOntologyConfig {
-                endpoint_url: "http://127.0.0.1:8080/mcp".into(),
                 catalog_name: "legal-bc".into(),
                 certified_only: true,
                 imported_terms: vec!["STATUTE".into(), "SUBPOENA".into()],
             }),
             c25: RingExtensionSource::NvidiaAutoOntology(NvidiaAutoOntologyConfig {
-                endpoint_url: "http://127.0.0.1:8080/mcp".into(),
                 catalog_name: "client-acme".into(),
                 certified_only: true,
                 imported_terms: vec!["MATTER_42".into()],
@@ -43,6 +41,16 @@ mod tests {
         assert!(go50.contains_exact("STATUTE"));
         assert!(go50.contains_exact("MATTER_42"));
         assert_eq!(go50.total_terms(), 53);
+
+        // Uncertified snapshot fails closed!
+        let uncert = CompiledOntology::compile(&OntologyPreset::NvidiaAutoOntology(
+            NvidiaAutoOntologyConfig {
+                catalog_name: "raw-draft".into(),
+                certified_only: false,
+                imported_terms: vec!["DRAFT_TERM".into()],
+            },
+        ));
+        assert_eq!(uncert, Err(OntologyError::UncertifiedImportRejected));
 
         // Exceeding 25-term ring budget fails closed.
         let too_many: Vec<String> = (0..26).map(|i| format!("TERM_{i}")).collect();

@@ -1809,3 +1809,53 @@ pub fn anytime_landmark_astar(
         &mut scratch,
     )
 }
+
+/// Exact deterministic BFS shortest path from `src` to `dst` on `graph` while
+/// excluding an optional broken undirected/directed link `broken = Some((a, b))`.
+/// Supersedes the retired stochastic `turtle_ant` biological routing module on
+/// single-host graphs (`O(V + E)` deterministic vs `O(ants * steps)` stochastic).
+pub fn exact_shortest_path_avoiding(
+    graph: &WeightedCsr,
+    src: u32,
+    dst: u32,
+    broken: Option<(u32, u32)>,
+) -> Option<Vec<u32>> {
+    let n = graph.num_nodes() as usize;
+    if (src as usize) >= n || (dst as usize) >= n {
+        return None;
+    }
+    if src == dst {
+        return Some(vec![src]);
+    }
+    let mut parent = vec![u32::MAX; n];
+    let mut visited = vec![false; n];
+    let mut q = std::collections::VecDeque::new();
+    visited[src as usize] = true;
+    q.push_back(src);
+
+    while let Some(u) = q.pop_front() {
+        for &v in graph.out_targets(u) {
+            if let Some((ba, bb)) = broken {
+                if (u == ba && v == bb) || (u == bb && v == ba) {
+                    continue;
+                }
+            }
+            if !visited[v as usize] {
+                visited[v as usize] = true;
+                parent[v as usize] = u;
+                if v == dst {
+                    let mut path = vec![dst];
+                    let mut cur = dst;
+                    while cur != src {
+                        cur = parent[cur as usize];
+                        path.push(cur);
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                q.push_back(v);
+            }
+        }
+    }
+    None
+}

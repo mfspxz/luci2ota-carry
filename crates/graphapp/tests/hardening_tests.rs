@@ -507,8 +507,8 @@ impl ActorClass for StampChat {
     type State = StampState;
     type Msg = Stamped;
     fn on_init(&self, _id: u32, _s: &mut StampState, _e: &Env, _o: &mut Outbox<Stamped>) {}
-    fn on_message(&self, _id: u32, s: &mut StampState, _m: Stamped, _e: &Env, _o: &mut Outbox<Stamped>) {
-        s.count += 1;
+    fn on_message(&self, _id: u32, s: &mut StampState, m: Stamped, _e: &Env, _o: &mut Outbox<Stamped>) {
+        s.count += 1 + u64::from(m.value == u32::MAX);
     }
     fn on_commit(&self, _id: u32, _s: &mut StampState, _e: &Env, _o: &mut Outbox<Stamped>) {}
     fn state_fold(&self, s: &StampState) -> u64 {

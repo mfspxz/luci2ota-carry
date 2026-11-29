@@ -11,13 +11,7 @@
 //!
 //! Usage: babel run [--manifest manifest.txt] [--batch NAME]
 
-mod checker;
-mod graph;
-mod rng;
-mod runner;
-mod sha256;
-mod subjects;
-mod transforms;
+use babel::runner;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

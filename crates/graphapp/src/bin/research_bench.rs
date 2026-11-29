@@ -17,8 +17,8 @@
 use graphapp::util::Rng;
 use graphapp::{
     exact_ppr_power_iter, exact_shortest_path_avoiding, local_push_ppr_with_scratch,
-    repair_broken_edge, verify_ppr_residual_bound, Budget, DzigPageRank, EdgeMutation, PprScratch,
-    TurtleAntConfig, VeilSolver, WeightedCsr,
+    verify_ppr_residual_bound, Budget, DzigPageRank, EdgeMutation, PprScratch,
+    VeilSolver, WeightedCsr,
 };
 use std::time::Instant;
 
@@ -214,68 +214,23 @@ fn main() {
     println!();
 
     // ---------------------------------------------------------------------
-    // 4. Turtle Ant (Cephalotes goniodontus) RankEdge vs Weighted vs Unweighted
+    // 4. ADV-10 Re-Verification: VeilSolver Induced Contraction vs Full PPR on BA(10k) & WS(10k)
     // ---------------------------------------------------------------------
-    println!("--- [4] Turtle Ant Pheromone Network Repair (100 trials: RankEdge vs Weighted vs Unweighted) ---");
-    let karate = WeightedCsr::karate_club();
-    let ws100 = WeightedCsr::synth_watts_strogatz(100, 6, 0.15, 2026);
-    let karate_path = exact_shortest_path_avoiding(&karate, 0, 33, None).unwrap();
-    let ws_path = exact_shortest_path_avoiding(&ws100, 0, 50, None).unwrap();
+    println!("--- [4] VeilSolver Induced Contraction vs Exact Full PPR (10k-node Graphs, ADV-10 Honest Comparison) ---");
+    let ws10k = WeightedCsr::synth_watts_strogatz(10_000, 8, 0.03, 2026);
+    for (g_name, g, seed) in [("BarabasiAlbert(10k,hub0)", &ba10k, 0u32), ("BarabasiAlbert(10k,leaf)", &ba10k, 9999u32), ("WattsStrogatz(10k)", &ws10k, 500u32)] {
+        let t_ex = Instant::now();
+        let exact = exact_ppr_power_iter(g, &[seed], 0.20, 1e-12, 200);
+        let ex_us = t_ex.elapsed().as_secs_f64() * 1e6;
 
-    for (g_name, g, backbone) in [
-        ("KarateClub(34)", &karate, karate_path.as_slice()),
-        ("WattsStrogatz(100)", &ws100, ws_path.as_slice()),
-    ] {
-        let broken = (backbone[0], backbone[1]);
-        let opt_hops = exact_shortest_path_avoiding(g, backbone[0], *backbone.last().unwrap(), Some(broken))
-            .map(|p| p.len() - 1)
-            .unwrap_or(0);
-        println!("  Graph={g_name} backbone_hops={} broken={broken:?} exact_detour_hops={opt_hops}", backbone.len() - 1);
-
-        for (p_name, make_cfg) in [
-            ("RankEdge(MLE)", TurtleAntConfig::rank_edge_mle as fn(u64) -> TurtleAntConfig),
-            ("Weighted(MLE)", TurtleAntConfig::weighted_mle as fn(u64) -> TurtleAntConfig),
-            ("Unweighted", TurtleAntConfig::unweighted as fn(u64) -> TurtleAntConfig),
-        ] {
-            let trials = 100usize;
-            let mut repaired = 0usize;
-            let mut stretches = Vec::new();
-            let mut entropies = Vec::with_capacity(trials);
-            let mut active_edges = Vec::with_capacity(trials);
-            let mut us_vec = Vec::with_capacity(trials);
-
-            for t in 0..trials {
-                let cfg = make_cfg(5000 + t as u64);
-                let t0 = Instant::now();
-                let rep = repair_broken_edge(g, backbone, broken, cfg);
-                us_vec.push(t0.elapsed().as_secs_f64() * 1e6);
-                if rep.repaired {
-                    repaired += 1;
-                    if let Some(st) = rep.path_stretch {
-                        stretches.push(st);
-                    }
-                }
-                entropies.push(rep.path_entropy_bits);
-                active_edges.push(rep.active_pheromone_edges as f64);
-            }
-            let (_, p50_us, _, p99_us) = quantiles(&mut us_vec);
-            let (mean_ent, _, _, _) = quantiles(&mut entropies);
-            let (mean_ae, _, _, _) = quantiles(&mut active_edges);
-            let mean_stretch = if stretches.is_empty() {
-                f64::NAN
-            } else {
-                stretches.iter().sum::<f64>() / stretches.len() as f64
-            };
-            println!(
-                "    {:<15} success={:3}%  stretch={:.2}x  entropy={:.3} bits  active_edges={:4.1}  time(p50={:.0}us p99={:.0}us)",
-                p_name,
-                repaired,
-                mean_stretch,
-                mean_ent,
-                mean_ae,
-                p50_us,
-                p99_us
-            );
-        }
+        let t_v = Instant::now();
+        let rep = VeilSolver::solve_certified(g, &[seed], 0.20, &[], None, 0.10, 32, 12);
+        let v_us = t_v.elapsed().as_secs_f64() * 1e6;
+        let true_l1: f64 = exact.iter().zip(&rep.approx_ppr).map(|(a, b)| (a - b).abs()).sum();
+        let det = exact_shortest_path_avoiding(g, seed, (seed + 50) % g.num_nodes(), None).map(|p| p.len() - 1).unwrap_or(0);
+        println!(
+            "  {:<25} Veil={:7.1}us (active={} edges={}) vs FullPPR={:7.1}us | true_L1={:.4} <= bound={:.4} cert={} detour_hops={}",
+            g_name, v_us, rep.final_active_nodes, rep.active_edge_visits, ex_us, true_l1, rep.cert.guaranteed_l1_bound, rep.certified, det
+        );
     }
 }

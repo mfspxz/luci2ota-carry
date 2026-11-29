@@ -25,9 +25,9 @@
 
 use graphapp::{
     exact_ppr_power_iter, exact_shortest_path_avoiding, local_push_ppr_active_set,
-    local_push_ppr_with_scratch, repair_broken_edge, verify_ppr_residual_bound, AttentionBag,
+    local_push_ppr_with_scratch, verify_ppr_residual_bound, AttentionBag,
     AttentionItem, Budget, DzigPageRank, EdgeMutation, EvidenceRecord, EvidenceVerdict,
-    FocalScratch, FocalSubgraph, PprScratch, QuotientSketch, TruthValue, TurtleAntConfig,
+    FocalScratch, FocalSubgraph, PprScratch, QuotientSketch, TruthValue,
     VeilSolver, WeightedCsr,
 };
 
@@ -282,8 +282,7 @@ fn opennars_evidence_prevents_diamond_double_counting_and_projects_ternary() {
 }
 
 #[test]
-fn turtle_ant_rank_edge_repairs_broken_trail_with_lower_entropy_than_weighted() {
-    // 5x5 planar grid (canopy branch mesh) with backbone across the middle row (10..=14), break (11, 12).
+fn exact_shortest_path_avoiding_finds_optimal_detour_around_ruptured_edge() {
     let mut edges = Vec::new();
     for r in 0..5u32 {
         for c in 0..5u32 {
@@ -297,38 +296,11 @@ fn turtle_ant_rank_edge_repairs_broken_trail_with_lower_entropy_than_weighted() 
         }
     }
     let grid = WeightedCsr::from_undirected_edges(25, &edges, vec![0; 25], vec![1.0; 25]);
-    let backbone = [10u32, 11, 12, 13, 14];
-    let broken = (11u32, 12u32);
-
-    let mut re_ok = 0usize;
-    let mut re_ent = 0.0f64;
-    let mut wt_ent = 0.0f64;
-    let trials = 20usize;
-    for t in 0..trials {
-        let seed = 1000 + t as u64;
-        let r_re = repair_broken_edge(&grid, &backbone, broken, TurtleAntConfig::rank_edge_mle(seed));
-        let r_wt = repair_broken_edge(&grid, &backbone, broken, TurtleAntConfig::weighted_mle(seed));
-        if r_re.repaired {
-            re_ok += 1;
-            // Verify repaired path never uses the broken edge.
-            let path = r_re.repaired_path.as_ref().unwrap();
-            assert_eq!(path[0], 10);
-            assert_eq!(*path.last().unwrap(), 14);
-            for w in path.windows(2) {
-                assert!(!((w[0] == 11 && w[1] == 12) || (w[0] == 12 && w[1] == 11)));
-            }
-        }
-        re_ent += r_re.path_entropy_bits;
-        wt_ent += r_wt.path_entropy_bits;
+    let direct = exact_shortest_path_avoiding(&grid, 10, 14, None).unwrap();
+    assert_eq!(direct.len() - 1, 4);
+    let detour = exact_shortest_path_avoiding(&grid, 10, 14, Some((11, 12))).unwrap();
+    assert_eq!(detour.len() - 1, 6);
+    for w in detour.windows(2) {
+        assert!(!((w[0] == 11 && w[1] == 12) || (w[0] == 12 && w[1] == 11)));
     }
-    assert!(
-        re_ok >= 14,
-        "expected RankEdge to repair >=70% of grid ruptures, got {re_ok}/{trials}"
-    );
-    assert!(
-        re_ent / trials as f64 <= wt_ent / trials as f64 + 0.15,
-        "RankEdge mean entropy ({:.3}) should remain tight vs Weighted ({:.3})",
-        re_ent / trials as f64,
-        wt_ent / trials as f64
-    );
 }

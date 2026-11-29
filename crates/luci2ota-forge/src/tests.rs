@@ -50,7 +50,6 @@ fn tri_platform_fleet_emits_linux_android_cloudflare_spines_and_go50_warning() {
     );
     vm.ontology = OntologyPreset::Go50 {
         d25: RingExtensionSource::NvidiaAutoOntology(NvidiaAutoOntologyConfig {
-            endpoint_url: "http://127.0.0.1:8080/mcp".into(),
             catalog_name: "domain-ops".into(),
             certified_only: true,
             imported_terms: vec!["DISPATCH".into()],

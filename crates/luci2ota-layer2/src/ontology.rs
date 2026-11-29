@@ -100,20 +100,19 @@ pub enum RingExtensionSource {
         ring_name: String,
         terms: Vec<String>,
     },
-    /// Pulls D-25 or C-25 terms dynamically from an `NVIDIA/auto-ontology` endpoint/MCP server.
+    /// Validates an offline-pinned snapshot of certified terms exported from `NVIDIA/auto-ontology`
+    /// (zero runtime network calls; fails closed if `certified_only` is false).
     NvidiaAutoOntology(NvidiaAutoOntologyConfig),
 }
 
-/// Configuration for the `NVIDIA/auto-ontology` semantic layer adapter.
+/// Offline-pinned certified term snapshot exported from `NVIDIA/auto-ontology`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NvidiaAutoOntologyConfig {
-    /// MCP or REST endpoint of the NVIDIA Auto-Ontology service.
-    pub endpoint_url: String,
-    /// Optional target database catalog / namespace.
+    /// Source database catalog / namespace identifier.
     pub catalog_name: String,
-    /// Fail-closed: accept only human-certified ontology terms (recommended: true).
+    /// Mandatory certification gate: compilation fails closed if `false`.
     pub certified_only: bool,
-    /// Cached/imported certified term snapshot for deterministic offline verification.
+    /// Pinned certified term snapshot for deterministic offline verification.
     pub imported_terms: Vec<String>,
 }
 
@@ -146,6 +145,8 @@ pub enum OntologyError {
     UnknownTerm(String),
     #[error("empty or whitespace-only ontology term is forbidden")]
     InvalidTermSyntax,
+    #[error("uncertified auto-ontology snapshot rejected (certified_only must be true)")]
+    UncertifiedImportRejected,
 }
 
 /// Compiled, immutable, exact-match ontology board ready for O(log N) validation.
@@ -181,6 +182,9 @@ impl CompiledOntology {
                 })
             }
             OntologyPreset::NvidiaAutoOntology(cfg) => {
+                if !cfg.certified_only {
+                    return Err(OntologyError::UncertifiedImportRejected);
+                }
                 let terms = validate_term_list(&cfg.imported_terms)?;
                 if terms.is_empty() {
                     return Err(OntologyError::EmptyOntology);
@@ -238,7 +242,12 @@ fn extract_ring(
     let raw = match src {
         RingExtensionSource::None => return Ok(BTreeSet::new()),
         RingExtensionSource::Static { terms, .. } => terms,
-        RingExtensionSource::NvidiaAutoOntology(cfg) => &cfg.imported_terms,
+        RingExtensionSource::NvidiaAutoOntology(cfg) => {
+            if !cfg.certified_only {
+                return Err(OntologyError::UncertifiedImportRejected);
+            }
+            &cfg.imported_terms
+        }
     };
     let set = validate_term_list(raw)?;
     if set.len() > max_terms {
