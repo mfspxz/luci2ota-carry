@@ -155,6 +155,46 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Append the sealed envelope, its lifecycle, FTS row and entities in ONE
+    /// `BEGIN IMMEDIATE` transaction: a crash or error leaves either every row or
+    /// none, and the head read inside `append` cannot race another writer.
+    /// Returns how many entities were new.
+    pub fn ingest_atomic(
+        &mut self,
+        evidence: EvidenceBox,
+        text: &str,
+        entities: &[ExtractedEntity],
+    ) -> Result<usize, PortError> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let result = self.ingest_rows(evidence, text, entities);
+        let finish = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        let finished = self.conn.execute_batch(finish).map_err(|e| PortError::Storage(e.to_string()));
+        let new_entities = result?;
+        finished?;
+        Ok(new_entities)
+    }
+
+    fn ingest_rows(
+        &mut self,
+        evidence: EvidenceBox,
+        text: &str,
+        entities: &[ExtractedEntity],
+    ) -> Result<usize, PortError> {
+        let id = evidence.header.id.clone();
+        self.append(evidence)?;
+        self.set_lifecycle(&id, LifecycleState::Unassigned)?;
+        self.index_fts(&id, text)?;
+        let mut new_entities = 0usize;
+        for ent in entities {
+            if self.upsert_entity(&id, ent)? {
+                new_entities += 1;
+            }
+        }
+        Ok(new_entities)
+    }
+
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String)>, PortError> {
         let mut stmt = self
             .conn
@@ -365,5 +405,60 @@ impl HotIndex for SqliteStore {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luci2ota_core::{
+        Direction, EntityKind, EvidenceHeader, HlcTimestamp, MediaKind, OriginMeta, PrincipalKind,
+        SpeakerId,
+    };
+
+    fn sealed(seq: u64) -> EvidenceBox {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let header = EvidenceHeader {
+            schema_version: 1,
+            id: EvidenceId::new(DeviceId::new("dev"), seq),
+            hlc: HlcTimestamp { wall_ms: 1, logical: 0 },
+            direction: Direction::Inbound,
+            media_kind: MediaKind::sniff(b"hello", None),
+            origin: OriginMeta {
+                speaker_id: SpeakerId::new("t"),
+                source_ip: "127.0.0.1".into(),
+                channel: "test".into(),
+            },
+            claimed_principal: PrincipalKind::Operator,
+            payload_digest: ContentDigest::hash_bytes(b"hello"),
+            payload_bytes: 5,
+            prev_box_digest: None,
+            parent_ids: vec![],
+            filename: None,
+        };
+        EvidenceBox::seal(header, Some(&key)).unwrap()
+    }
+
+    /// SEC crash-consistency: a failure after the event-log insert (entities table
+    /// missing) must roll back the envelope, lifecycle and FTS rows together.
+    #[test]
+    fn ingest_atomic_rolls_back_every_row_on_late_failure() {
+        let dir = std::env::temp_dir().join(format!("l2o-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("t.db");
+        let mut store = SqliteStore::open(&db_path).unwrap();
+        Connection::open(&db_path).unwrap().execute("DROP TABLE entities", []).unwrap();
+        let ent = ExtractedEntity {
+            kind: EntityKind::Email,
+            normalized: "a@b.c".into(),
+            raw_span: "a@b.c".into(),
+            extractor: "t".into(),
+        };
+        assert!(store.ingest_atomic(sealed(1), "hello a@b.c", &[ent]).is_err());
+        assert_eq!(store.count().unwrap(), 0, "envelope survived a failed ingest");
+        assert!(store.search_fts("hello", 5).unwrap().is_empty(), "FTS row survived");
+        assert!(store.get_lifecycle(&sealed(1).header.id).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

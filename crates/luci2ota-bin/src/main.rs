@@ -4,9 +4,10 @@
 mod store;
 
 use axum::{
-    extract::{Query, State},
-    http::StatusCode,
-    response::Html,
+    extract::{Query, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{Html, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -14,7 +15,7 @@ use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use luci2ota_core::{
     CasStore, ContentDigest, DeviceId, Direction, EntityExtractor, EvidenceBox, EvidenceHeader,
-    EvidenceId, EventLog, HlcTimestamp, HotIndex, KeyRegistry, LifecycleState, MediaKind,
+    EvidenceId, EventLog, HlcTimestamp, KeyRegistry, MediaKind,
     OriginMeta, PrincipalKind, SpeakerId, TernaryVerdict,
 };
 use luci2ota_forge::{
@@ -95,6 +96,33 @@ struct NodeKeys {
     operator_seed_hex: String,
     agent_seed_hex: String,
     cas_aead_key_hex: String,
+    /// Bearer secret for the REST API. Absent in key files created before it existed;
+    /// `open` then generates one and rewrites the file atomically.
+    #[serde(default)]
+    api_token_hex: String,
+}
+
+const API_TOKEN_DOMAIN: &[u8] = b"luci2ota.api-token.v1";
+
+/// Write the key file atomically with owner-only permissions from creation: the
+/// secret is never visible under a permissive mode, even briefly, and a crash
+/// leaves either the old file or the complete new one.
+fn write_keys_atomic(path: &Path, keys: &NodeKeys) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    let json = serde_json::to_string_pretty(keys).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    let _ = fs::remove_file(&tmp);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 struct LocalNode {
@@ -106,6 +134,7 @@ struct LocalNode {
     cas: EncryptedFsCas,
     db: SqliteStore,
     extractor: RegexEntityExtractor,
+    api_token_digest: ContentDigest,
 }
 
 impl LocalNode {
@@ -113,6 +142,8 @@ impl LocalNode {
         fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
         let key_path = data_dir.join("node.keys.json");
         if !key_path.exists() {
+            let mut api_token = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut api_token);
             let mut op_seed = [0u8; 32];
             let mut ag_seed = [0u8; 32];
             let mut cas_key = [0u8; 32];
@@ -124,14 +155,9 @@ impl LocalNode {
                 operator_seed_hex: hex::encode(op_seed),
                 agent_seed_hex: hex::encode(ag_seed),
                 cas_aead_key_hex: hex::encode(cas_key),
+                api_token_hex: hex::encode(api_token),
             };
-            let json = serde_json::to_string_pretty(&keys).map_err(|e| e.to_string())?;
-            fs::write(&key_path, json).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-            }
+            write_keys_atomic(&key_path, &keys)?;
         }
         // Generate default "Just Works" Dual-Recall docs into data_dir/docs/
         let bundle = generate_fleet_bundle(&preset_just_works()).map_err(|e| e.to_string())?;
@@ -150,7 +176,14 @@ impl LocalNode {
     fn open(data_dir: &Path) -> Result<Self, String> {
         let key_raw = fs::read_to_string(data_dir.join("node.keys.json"))
             .map_err(|_| format!("node not initialized at {}; run `luci2ota init` first", data_dir.display()))?;
-        let keys: NodeKeys = serde_json::from_str(&key_raw).map_err(|e| e.to_string())?;
+        let mut keys: NodeKeys = serde_json::from_str(&key_raw).map_err(|e| e.to_string())?;
+        if keys.api_token_hex.is_empty() {
+            let mut t = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut t);
+            keys.api_token_hex = hex::encode(t);
+            write_keys_atomic(&data_dir.join("node.keys.json"), &keys)?;
+        }
+        let api_token_digest = ContentDigest::hash_domain(API_TOKEN_DOMAIN, keys.api_token_hex.as_bytes());
         let op_seed: [u8; 32] = hex::decode(&keys.operator_seed_hex)
             .map_err(|e| e.to_string())?
             .try_into()
@@ -192,10 +225,11 @@ impl LocalNode {
             cas,
             db,
             extractor: RegexEntityExtractor::new(),
+            api_token_digest,
         })
     }
 
-    fn ingest_text(&mut self, text: &str, as_agent: bool) -> Result<Value, String> {
+    fn ingest_text(&mut self, text: &str, as_agent: bool, channel: &str) -> Result<Value, String> {
         let bytes = text.as_bytes();
         let payload_digest = self.cas.put(bytes).map_err(|e| e.to_string())?;
         let (dev_id, principal, signing_key) = if as_agent {
@@ -230,7 +264,7 @@ impl LocalNode {
             origin: OriginMeta {
                 speaker_id: SpeakerId::new(if as_agent { "mcp-agent" } else { "operator" }),
                 source_ip: "127.0.0.1".into(),
-                channel: if as_agent { "mcp-stdio" } else { "cli" }.into(),
+                channel: channel.into(),
             },
             claimed_principal: principal,
             payload_digest,
@@ -243,19 +277,11 @@ impl LocalNode {
         sealed
             .verify(&self.registry, Some(bytes))
             .map_err(|e| e.to_string())?;
-        self.db.append(sealed.clone()).map_err(|e| e.to_string())?;
-        self.db
-            .set_lifecycle(&id, LifecycleState::Unassigned)
-            .map_err(|e| e.to_string())?;
-        self.db.index_fts(&id, text).map_err(|e| e.to_string())?;
-
         let extracted = self.extractor.extract(text);
-        let mut new_entities = 0usize;
-        for ent in &extracted {
-            if self.db.upsert_entity(&id, ent).map_err(|e| e.to_string())? {
-                new_entities += 1;
-            }
-        }
+        let new_entities = self
+            .db
+            .ingest_atomic(sealed.clone(), text, &extracted)
+            .map_err(|e| e.to_string())?;
 
         Ok(json!({
             "verdict": TernaryVerdict::Proven,
@@ -418,7 +444,7 @@ fn run_mcp_stdio(data_dir: &Path) -> Result<(), String> {
                 let result = match name {
                     "luci_drop_evidence" if policy.permits_tool(AllowlistedMcpTool::DropEvidence) => {
                         let text = args.get("content").and_then(Value::as_str).unwrap_or("");
-                        node.ingest_text(text, true)
+                        node.ingest_text(text, true, "mcp-stdio")
                     }
                     "luci_search" if policy.permits_tool(AllowlistedMcpTool::SearchPartition) => {
                         let q = args.get("query").and_then(Value::as_str).unwrap_or("");
@@ -457,15 +483,37 @@ struct SearchQuery {
     q: String,
 }
 
+/// Reject any request that does not carry `Authorization: Bearer <api token>`.
+/// The presented token is hashed and compared in constant time.
+async fn require_bearer(
+    State(n): State<Arc<Mutex<LocalNode>>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let expected = n.lock().unwrap().api_token_digest;
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let digest = ContentDigest::hash_domain(API_TOKEN_DOMAIN, presented.as_bytes());
+    if !digest.ct_eq(&expected) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
+}
+
 async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> {
     let node = Arc::new(Mutex::new(LocalNode::open(&data_dir)?));
-    let app = Router::new()
-        .route("/api/v1/health", get(|| async { Json(json!({"status":"ok"})) }))
+    // Data routes require the node's bearer token. HTTP callers are never the
+    // operator: ingestion is signed by the delegated-agent key.
+    let protected = Router::new()
         .route(
             "/api/v1/evidence",
             post(|State(n): State<Arc<Mutex<LocalNode>>>, Json(req): Json<IngestReq>| async move {
                 let mut guard = n.lock().unwrap();
-                match guard.ingest_text(&req.text, false) {
+                match guard.ingest_text(&req.text, true, "http") {
                     Ok(v) => (StatusCode::OK, Json(v)),
                     Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
                 }
@@ -488,6 +536,10 @@ async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> 
                 Json(guard.verify_all())
             }),
         )
+        .route_layer(middleware::from_fn_with_state(node.clone(), require_bearer));
+    let app = Router::new()
+        .route("/api/v1/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .merge(protected)
         .route(
             "/docs",
             get(|State(n): State<Arc<Mutex<LocalNode>>>| async move {
@@ -525,7 +577,7 @@ async fn main() {
             );
         }),
         Command::Ingest { data_dir, text } => LocalNode::open(&data_dir)
-            .and_then(|mut n| n.ingest_text(&text, false))
+            .and_then(|mut n| n.ingest_text(&text, false, "cli"))
             .map(|v| println!("{v}")),
         Command::Search { data_dir, query } => LocalNode::open(&data_dir)
             .and_then(|n| n.db.search_fts(&query, 20).map_err(|e| e.to_string()))
