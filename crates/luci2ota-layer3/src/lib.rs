@@ -19,6 +19,7 @@ pub enum AllowlistedMcpTool {
     QueueForOperator,
     VerifyReceipt,
     DocsLookup,
+    GraphAnalyze,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

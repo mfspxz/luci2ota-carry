@@ -1,10 +1,13 @@
 //! `luci2ota` — Single-Binary Local Node, Allowlisted MCP Server, REST Gateway,
-//! Dual-Recall DocForge, and Deterministic Fleet Deployment Generator.
+//! Dual-Recall DocForge, Deterministic Fleet Generator, and Unified Organelle Host
+//! composing `lowland` (boundary/tail/claim/key enforcement), `graphapp`
+//! (`AdaptiveGraphRuntime` entity analytics), and `babel` (metamorphic self-audit).
 
+mod babel_bridge;
 mod store;
 
 use axum::{
-    extract::{Query, Request, State},
+    extract::{DefaultBodyLimit, Query, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, Response},
@@ -13,10 +16,15 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use ed25519_dalek::SigningKey;
+use graphapp::{AdaptiveGraphRuntime, ResourcePolicy};
+use lowland::{
+    decode_key, validate_claim, validate_tail, ClaimArtifact, Evidence as LowlandEvidence,
+    KeyInput, TailVerdict,
+};
 use luci2ota_core::{
     CasStore, ContentDigest, DeviceId, Direction, EntityExtractor, EvidenceBox, EvidenceHeader,
-    EvidenceId, EventLog, HlcTimestamp, KeyRegistry, MediaKind,
-    OriginMeta, PrincipalKind, SpeakerId, TernaryVerdict,
+    EvidenceId, EventLog, HlcTimestamp, KeyRegistry, MediaKind, OriginMeta, PrincipalKind,
+    SpeakerId, TernaryVerdict,
 };
 use luci2ota_forge::{
     generate_fleet_bundle, preset_just_works, recommend_node_profile, FleetSpec, NodeHardware,
@@ -29,15 +37,24 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{self, BufRead, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::{EncryptedFsCas, SqliteStore};
 
+/// Hard resource cap per ingested payload (`ALLOC-UNBOUNDED` defense).
+pub const MAX_INGEST_BYTES: usize = 64 * 1024;
+/// Hard per-frame line cap on MCP stdio JSON-RPC (`ALLOC-UNBOUNDED` defense).
+pub const MAX_MCP_LINE_BYTES: u64 = 128 * 1024;
+
 #[derive(Parser)]
-#[command(name = "luci2ota", version, about = "Deterministic evidence-first core, 4-layer deployment generator, Dual-Recall docs, and allowlisted MCP server")]
+#[command(
+    name = "luci2ota",
+    version,
+    about = "Evidence-first local node composing Lowland enforcement, GraphApp analytics, and BABEL metamorphic verification"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -45,43 +62,56 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize a ready-to-use local node (keys mode 0600, E2EE CAS, SQLite WAL/FTS5, Dual-Recall docs).
+    /// Initialize a local node (0600 keys, E2EE CAS, blind-indexed AEAD SQLite WAL, pinned anchor).
     Init {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
         #[arg(long, default_value = "operator-local")]
         device_id: String,
     },
-    /// Seal a text message immutably into E2EE CAS + SQLite WAL + exact entity index.
+    /// Seal a text message immutably into E2EE CAS + blind-indexed AEAD SQLite + receipt log + pinned anchor.
     Ingest {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
         text: String,
     },
-    /// Deterministic full-text search over local FTS5 index (zero LLM).
+    /// Deterministic blind-indexed token search over encrypted SQLite store (zero plaintext on disk).
     Search {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
         query: String,
     },
-    /// Independently audit every EvidenceBox signature, hash chain, and encrypted CAS blob -> PROVEN / DISPROVEN.
+    /// Audit signatures, hash chains, E2EE CAS, receipt-log tail (`lowland::validate_tail`), and pinned head anchor.
     Verify {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
     },
-    /// Deterministically generate a System-Zero deployment bundle (Linux, Android APK, Cloudflare) + Dual-Recall docs.
+    /// Build the provenance-backed entity co-occurrence graph and analyze it via `graphapp::AdaptiveGraphRuntime`.
+    Graph {
+        #[arg(long, default_value = "./luci2ota-data")]
+        data_dir: PathBuf,
+        /// Seal the analytical report back into the node as a DelegatedAgent `EvidenceBox`.
+        #[arg(long)]
+        seal: bool,
+    },
+    /// Execute BABEL's metamorphic representation transforms + mutant kill-rate calibration on `graphapp`.
+    BabelAudit {
+        #[arg(long, default_value_t = 4)]
+        seeds: u64,
+    },
+    /// Deterministically generate a System-Zero deployment bundle + Dual-Recall docs.
     Forge {
         #[arg(long, default_value = "just-works")]
         preset: String,
         #[arg(long, default_value = "./luci2ota-deploy-out")]
         out: PathBuf,
     },
-    /// Run the allowlisted JSON-RPC 2.0 MCP server over stdin/stdout (DefaultDenyPolicy enforced).
+    /// Run the allowlisted JSON-RPC 2.0 MCP server over stdin/stdout (`DefaultDenyPolicy` enforced).
     McpStdio {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
     },
-    /// Serve REST API (/api/v1/*), Human Recall docs (/docs), and Machine Recall index (/llms.txt).
+    /// Serve bearer-authenticated REST API (`/api/v1/*`), Human Recall docs (`/docs`), and `/llms.txt`.
     Serve {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
@@ -96,21 +126,30 @@ struct NodeKeys {
     operator_seed_hex: String,
     agent_seed_hex: String,
     cas_aead_key_hex: String,
-    /// Bearer secret for the REST API. Absent in key files created before it existed;
-    /// `open` then generates one and rewrites the file atomically.
     #[serde(default)]
     api_token_hex: String,
 }
 
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct PinnedLedgerAnchor {
+    total_boxes: u64,
+    /// `device_id -> (max_seq, head_box_digest_hex)`
+    heads: BTreeMap<String, (u64, String)>,
+    anchor_mac_hex: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReceiptLine {
+    evidence_id: String,
+    device_id: String,
+    local_seq: u64,
+    box_digest: String,
+}
+
 const API_TOKEN_DOMAIN: &[u8] = b"luci2ota.api-token.v1";
 
-/// Write the key file atomically with owner-only permissions from creation: the
-/// secret is never visible under a permissive mode, even briefly, and a crash
-/// leaves either the old file or the complete new one.
-fn write_keys_atomic(path: &Path, keys: &NodeKeys) -> Result<(), String> {
-    use std::fs::OpenOptions;
-    let json = serde_json::to_string_pretty(keys).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
     let _ = fs::remove_file(&tmp);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -120,9 +159,34 @@ fn write_keys_atomic(path: &Path, keys: &NodeKeys) -> Result<(), String> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    f.write_all(bytes).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn write_keys_atomic(path: &Path, keys: &NodeKeys) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(keys).map_err(|e| e.to_string())?;
+    write_private_atomic(path, json.as_bytes())
+}
+
+/// Strictly decode a 32-byte hex secret via `lowland::decode_key` (fails closed on non-hex/empty/wrong length).
+fn decode_key_32(label: &str, text: &str) -> Result<[u8; 32], String> {
+    let raw = decode_key(KeyInput::Text(text))
+        .map_err(|e| format!("lowland::decode_key rejected `{label}`: {e:?}"))?;
+    raw.try_into()
+        .map_err(|_| format!("invalid `{label}` key length (expected 32 bytes)"))
+}
+
+fn compute_anchor_mac(anchor_key: &[u8; 32], total_boxes: u64, heads: &BTreeMap<String, (u64, String)>) -> ContentDigest {
+    let mut canonical = Vec::new();
+    canonical.extend_from_slice(&total_boxes.to_le_bytes());
+    for (dev, (seq, dig)) in heads {
+        canonical.extend_from_slice(&(dev.len() as u32).to_le_bytes());
+        canonical.extend_from_slice(dev.as_bytes());
+        canonical.extend_from_slice(&seq.to_le_bytes());
+        canonical.extend_from_slice(dig.as_bytes());
+    }
+    ContentDigest::keyed_mac(anchor_key, "luci2ota.ledger-anchor.v1", &[&canonical])
 }
 
 struct LocalNode {
@@ -130,6 +194,7 @@ struct LocalNode {
     device_id: DeviceId,
     operator_key: SigningKey,
     agent_key: SigningKey,
+    anchor_key: [u8; 32],
     registry: KeyRegistry,
     cas: EncryptedFsCas,
     db: SqliteStore,
@@ -143,10 +208,10 @@ impl LocalNode {
         let key_path = data_dir.join("node.keys.json");
         if !key_path.exists() {
             let mut api_token = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut api_token);
             let mut op_seed = [0u8; 32];
             let mut ag_seed = [0u8; 32];
             let mut cas_key = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut api_token);
             rand::rngs::OsRng.fill_bytes(&mut op_seed);
             rand::rngs::OsRng.fill_bytes(&mut ag_seed);
             rand::rngs::OsRng.fill_bytes(&mut cas_key);
@@ -159,7 +224,6 @@ impl LocalNode {
             };
             write_keys_atomic(&key_path, &keys)?;
         }
-        // Generate default "Just Works" Dual-Recall docs into data_dir/docs/
         let bundle = generate_fleet_bundle(&preset_just_works()).map_err(|e| e.to_string())?;
         for (rel, content) in &bundle.files {
             if rel.starts_with("docs/") {
@@ -170,12 +234,25 @@ impl LocalNode {
                 fs::write(target, content).map_err(|e| e.to_string())?;
             }
         }
-        Self::open(data_dir)
+        let node = Self::open(data_dir)?;
+        let anchor_path = data_dir.join("anchor.pin.json");
+        if !anchor_path.exists() {
+            node.write_anchor(0, &BTreeMap::new())?;
+        }
+        let receipt_path = data_dir.join("receipts.jsonl");
+        if !receipt_path.exists() {
+            write_private_atomic(&receipt_path, b"")?;
+        }
+        Ok(node)
     }
 
     fn open(data_dir: &Path) -> Result<Self, String> {
-        let key_raw = fs::read_to_string(data_dir.join("node.keys.json"))
-            .map_err(|_| format!("node not initialized at {}; run `luci2ota init` first", data_dir.display()))?;
+        let key_raw = fs::read_to_string(data_dir.join("node.keys.json")).map_err(|_| {
+            format!(
+                "node not initialized at {}; run `luci2ota init` first",
+                data_dir.display()
+            )
+        })?;
         let mut keys: NodeKeys = serde_json::from_str(&key_raw).map_err(|e| e.to_string())?;
         if keys.api_token_hex.is_empty() {
             let mut t = [0u8; 32];
@@ -183,19 +260,16 @@ impl LocalNode {
             keys.api_token_hex = hex::encode(t);
             write_keys_atomic(&data_dir.join("node.keys.json"), &keys)?;
         }
-        let api_token_digest = ContentDigest::hash_domain(API_TOKEN_DOMAIN, keys.api_token_hex.as_bytes());
-        let op_seed: [u8; 32] = hex::decode(&keys.operator_seed_hex)
-            .map_err(|e| e.to_string())?
-            .try_into()
-            .map_err(|_| "invalid operator seed len")?;
-        let ag_seed: [u8; 32] = hex::decode(&keys.agent_seed_hex)
-            .map_err(|e| e.to_string())?
-            .try_into()
-            .map_err(|_| "invalid agent seed len")?;
-        let cas_key: [u8; 32] = hex::decode(&keys.cas_aead_key_hex)
-            .map_err(|e| e.to_string())?
-            .try_into()
-            .map_err(|_| "invalid cas key len")?;
+
+        // Enforce Lowland strict hex key decoding on every secret before installing!
+        let op_seed = decode_key_32("operator_seed_hex", &keys.operator_seed_hex)?;
+        let ag_seed = decode_key_32("agent_seed_hex", &keys.agent_seed_hex)?;
+        let cas_key = decode_key_32("cas_aead_key_hex", &keys.cas_aead_key_hex)?;
+        let _ = decode_key_32("api_token_hex", &keys.api_token_hex)?;
+
+        let api_token_digest =
+            ContentDigest::hash_domain(API_TOKEN_DOMAIN, keys.api_token_hex.as_bytes());
+        let anchor_key = blake3::derive_key("luci2ota.anchor-mac-key.v1", &cas_key);
 
         let operator_key = SigningKey::from_bytes(&op_seed);
         let agent_key = SigningKey::from_bytes(&ag_seed);
@@ -215,12 +289,14 @@ impl LocalNode {
         );
 
         let cas = EncryptedFsCas::open(data_dir.join("cas"), cas_key).map_err(|e| e.to_string())?;
-        let db = SqliteStore::open(data_dir.join("luci2ota.db")).map_err(|e| e.to_string())?;
+        let db =
+            SqliteStore::open(data_dir.join("luci2ota.db"), cas_key).map_err(|e| e.to_string())?;
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             device_id,
             operator_key,
             agent_key,
+            anchor_key,
             registry,
             cas,
             db,
@@ -229,8 +305,44 @@ impl LocalNode {
         })
     }
 
+    fn read_verified_anchor(&self) -> Result<PinnedLedgerAnchor, String> {
+        let anchor_path = self.data_dir.join("anchor.pin.json");
+        let raw = fs::read_to_string(&anchor_path)
+            .map_err(|_| "missing anchor.pin.json (possible anchor deletion)".to_string())?;
+        let pin: PinnedLedgerAnchor = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let claimed = ContentDigest::from_hex(&pin.anchor_mac_hex)
+            .map_err(|_| "corrupt anchor_mac_hex".to_string())?;
+        let expected = compute_anchor_mac(&self.anchor_key, pin.total_boxes, &pin.heads);
+        if !claimed.ct_eq(&expected) {
+            return Err("anchor.pin.json MAC verification failed (tampered anchor)".into());
+        }
+        Ok(pin)
+    }
+
+    fn write_anchor(
+        &self,
+        total_boxes: u64,
+        heads: &BTreeMap<String, (u64, String)>,
+    ) -> Result<(), String> {
+        let mac = compute_anchor_mac(&self.anchor_key, total_boxes, heads);
+        let pin = PinnedLedgerAnchor {
+            total_boxes,
+            heads: heads.clone(),
+            anchor_mac_hex: mac.to_hex(),
+        };
+        let bytes = serde_json::to_vec_pretty(&pin).map_err(|e| e.to_string())?;
+        write_private_atomic(&self.data_dir.join("anchor.pin.json"), &bytes)
+    }
+
     fn ingest_text(&mut self, text: &str, as_agent: bool, channel: &str) -> Result<Value, String> {
         let bytes = text.as_bytes();
+        if bytes.len() > MAX_INGEST_BYTES {
+            return Err(format!(
+                "payload size {} exceeds MAX_INGEST_BYTES ({MAX_INGEST_BYTES})",
+                bytes.len()
+            ));
+        }
+        let mut pin = self.read_verified_anchor()?;
         let payload_digest = self.cas.put(bytes).map_err(|e| e.to_string())?;
         let (dev_id, principal, signing_key) = if as_agent {
             (
@@ -239,14 +351,18 @@ impl LocalNode {
                 &self.agent_key,
             )
         } else {
-            (self.device_id.clone(), PrincipalKind::Operator, &self.operator_key)
+            (
+                self.device_id.clone(),
+                PrincipalKind::Operator,
+                &self.operator_key,
+            )
         };
 
         let (next_seq, prev_digest) = match self.db.head_for_device(&dev_id).map_err(|e| e.to_string())? {
             Some((s, d)) => (s + 1, Some(d)),
             None => (1, None),
         };
-        let id = EvidenceId::new(dev_id, next_seq);
+        let id = EvidenceId::new(dev_id.clone(), next_seq);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -283,6 +399,28 @@ impl LocalNode {
             .ingest_atomic(sealed.clone(), text, &extracted)
             .map_err(|e| e.to_string())?;
 
+        // Append receipt line to receipts.jsonl & update MAC-pinned anchor.pin.json!
+        let rec_line = ReceiptLine {
+            evidence_id: id.to_string(),
+            device_id: dev_id.as_str().to_string(),
+            local_seq: next_seq,
+            box_digest: sealed.box_digest.to_hex(),
+        };
+        let mut line_bytes = serde_json::to_vec(&rec_line).map_err(|e| e.to_string())?;
+        line_bytes.push(b'\n');
+        let mut rf = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.data_dir.join("receipts.jsonl"))
+            .map_err(|e| e.to_string())?;
+        rf.write_all(&line_bytes).map_err(|e| e.to_string())?;
+        rf.sync_all().map_err(|e| e.to_string())?;
+
+        pin.total_boxes += 1;
+        pin.heads
+            .insert(dev_id.as_str().to_string(), (next_seq, sealed.box_digest.to_hex()));
+        self.write_anchor(pin.total_boxes, &pin.heads)?;
+
         Ok(json!({
             "verdict": TernaryVerdict::Proven,
             "evidence_id": id.to_string(),
@@ -295,20 +433,92 @@ impl LocalNode {
     }
 
     fn verify_all(&self) -> Value {
+        // 1. Verify MAC-pinned ledger anchor (`LEDGER-TRUNCATION` gate).
+        let pin = match self.read_verified_anchor() {
+            Ok(p) => p,
+            Err(e) => {
+                return json!({
+                    "verdict": TernaryVerdict::Disproven,
+                    "truncation_detected": true,
+                    "reason": e
+                });
+            }
+        };
+
+        // 2. Enforce `lowland::validate_tail` on `receipts.jsonl` BEFORE trusting receipt lines!
+        let receipt_bytes = match fs::read(self.data_dir.join("receipts.jsonl")) {
+            Ok(b) => b,
+            Err(e) => {
+                return json!({
+                    "verdict": TernaryVerdict::Disproven,
+                    "reason": format!("missing receipts.jsonl: {e}")
+                });
+            }
+        };
+        let tail_verdict = validate_tail(&receipt_bytes, &|line| {
+            serde_json::from_slice::<ReceiptLine>(line).is_ok()
+        });
+        let receipt_lines = match tail_verdict {
+            TailVerdict::Clean { lines } => lines,
+            TailVerdict::TornTail {
+                valid_lines,
+                dropped_tail_bytes,
+                ..
+            } => {
+                return json!({
+                    "verdict": TernaryVerdict::Disproven,
+                    "reason": "torn receipt tail detected by lowland::validate_tail",
+                    "valid_lines": valid_lines,
+                    "dropped_tail_bytes": dropped_tail_bytes,
+                });
+            }
+            TailVerdict::Corrupt { line, byte_offset } => {
+                return json!({
+                    "verdict": TernaryVerdict::Disproven,
+                    "reason": "corrupt receipt line detected by lowland::validate_tail",
+                    "line": line,
+                    "byte_offset": byte_offset,
+                });
+            }
+        };
+        if receipt_lines as u64 != pin.total_boxes {
+            return json!({
+                "verdict": TernaryVerdict::Disproven,
+                "truncation_detected": true,
+                "reason": format!(
+                    "receipts.jsonl count ({receipt_lines}) != pinned anchor ({})",
+                    pin.total_boxes
+                )
+            });
+        }
+
+        // 3. Verify all SQLite envelopes, E2EE CAS payloads, Ed25519 signatures, and hash chains.
         let envelopes = match self.db.list_all_envelopes() {
             Ok(v) => v,
             Err(e) => {
                 return json!({ "verdict": TernaryVerdict::Disproven, "error": e.to_string() });
             }
         };
-        if envelopes.is_empty() {
-            return json!({ "verdict": TernaryVerdict::Proven, "verified_boxes": 0 });
+        if envelopes.len() as u64 != pin.total_boxes {
+            return json!({
+                "verdict": TernaryVerdict::Disproven,
+                "truncation_detected": true,
+                "reason": format!(
+                    "SQLite event_log count ({}) != pinned anchor ({})",
+                    envelopes.len(),
+                    pin.total_boxes
+                )
+            });
         }
-        let mut prev_by_dev: BTreeMap<DeviceId, (u64, ContentDigest)> = BTreeMap::new();
+
+        let mut prev_by_dev: BTreeMap<String, (u64, String)> = BTreeMap::new();
         for b in &envelopes {
-            let dev = &b.header.id.device_id;
-            let (exp_seq, exp_prev) = match prev_by_dev.get(dev) {
-                Some((s, d)) => (s + 1, Some(*d)),
+            let dev = b.header.id.device_id.as_str().to_string();
+            let (exp_seq, exp_prev) = match prev_by_dev.get(&dev) {
+                Some((s, d)) => (
+                    s + 1,
+                    Some(ContentDigest::from_hex(d).expect("valid hex digest")),
+                ),
                 None => (1, None),
             };
             if b.header.id.local_seq != exp_seq || b.header.prev_box_digest != exp_prev {
@@ -335,9 +545,115 @@ impl LocalNode {
                     "reason": e.to_string()
                 });
             }
-            prev_by_dev.insert(dev.clone(), (b.header.id.local_seq, b.box_digest));
+            prev_by_dev.insert(dev, (b.header.id.local_seq, b.box_digest.to_hex()));
         }
-        json!({ "verdict": TernaryVerdict::Proven, "verified_boxes": envelopes.len() })
+
+        if prev_by_dev != pin.heads {
+            return json!({
+                "verdict": TernaryVerdict::Disproven,
+                "truncation_detected": true,
+                "reason": "per-device head digest mismatch against anchor.pin.json"
+            });
+        }
+
+        // 4. Enforce `lowland::validate_claim`: an empty ledger returns `Unknown` (EmptyEvidence),
+        //    never a vacuous `Proven`!
+        let pinned_bytes = pin.anchor_mac_hex.as_bytes();
+        let ev_items: Vec<LowlandEvidence<'_>> = envelopes
+            .iter()
+            .map(|b| LowlandEvidence {
+                payload: b.box_digest.as_bytes(),
+                signature: b.signature_hex.as_deref().unwrap_or("").as_bytes(),
+            })
+            .collect();
+        let claim_report = validate_claim(
+            &ClaimArtifact {
+                claim: Some("node_ledger_integrity"),
+                embedded_anchor: Some(pinned_bytes),
+                evidence: &ev_items,
+            },
+            pinned_bytes,
+            &|ev, anchor| !ev.signature.is_empty() && anchor == pinned_bytes,
+        );
+        if !claim_report.proven {
+            return json!({
+                "verdict": TernaryVerdict::Unknown,
+                "verified_boxes": 0,
+                "lowland_reasons": format!("{:?}", claim_report.reasons),
+            });
+        }
+
+        json!({
+            "verdict": TernaryVerdict::Proven,
+            "verified_boxes": envelopes.len(),
+            "pinned_anchor_mac": pin.anchor_mac_hex,
+        })
+    }
+
+    /// Build the provenance-backed entity co-occurrence graph from encrypted `SqliteStore`
+    /// and analyze it through `graphapp::AdaptiveGraphRuntime` (optionally sealing the result).
+    fn analyze_entity_graph(&mut self, seal_report: bool) -> Result<Value, String> {
+        let (labels, edges) = self
+            .db
+            .build_entity_cooccurrence_graph()
+            .map_err(|e| e.to_string())?;
+        let n = labels.len() as u32;
+        if n == 0 {
+            return Ok(json!({
+                "verdict": TernaryVerdict::Unknown,
+                "nodes": 0,
+                "edges": 0,
+                "reason": "no extracted entities in store yet"
+            }));
+        }
+        let mut rt = AdaptiveGraphRuntime::new(n, &edges, 0.85, ResourcePolicy::default())
+            .map_err(|e| format!("AdaptiveGraphRuntime error: {e:?}"))?;
+        let global = rt
+            .apply_mutations_and_rank(&[], 0.85, 1e-10, 80, 10)
+            .map_err(|e| format!("global rank error: {e:?}"))?;
+        let top_seed = global.top_ranked.first().map(|&(u, _)| u).unwrap_or(0);
+        let local = rt
+            .query_local_ppr(&[top_seed], 0.15, 1e-4, 50_000, true)
+            .map_err(|e| format!("local PPR error: {e:?}"))?;
+        let state_words: Vec<u64> = global
+            .top_ranked
+            .iter()
+            .map(|&(u, r)| (u as u64) ^ r.to_bits())
+            .collect();
+        let (state_root, commit_mode) = rt
+            .commit_state_words(&state_words, &[0])
+            .map_err(|e| format!("commit error: {e:?}"))?;
+
+        let top_entities: Vec<Value> = global
+            .top_ranked
+            .iter()
+            .map(|&(u, score)| json!({"entity": labels[u as usize], "pagerank": score}))
+            .collect();
+        let cluster_entities: Vec<&str> = local
+            .sweep_cluster
+            .iter()
+            .filter_map(|&u| labels.get(u as usize).map(String::as_str))
+            .collect();
+
+        let mut out = json!({
+            "verdict": TernaryVerdict::Proven,
+            "nodes": n,
+            "edges": edges.len(),
+            "global_solver": format!("{:?}", global.solver),
+            "local_solver": format!("{:?}", local.solver),
+            "top_entities": top_entities,
+            "focal_cluster": cluster_entities,
+            "certified_l1_bound": local.certificate.map(|c| c.guaranteed_l1_bound),
+            "state_commitment_hex": hex::encode(state_root),
+            "commitment_mode": commit_mode,
+        });
+
+        if seal_report {
+            let summary = serde_json::to_string(&out).map_err(|e| e.to_string())?;
+            let receipt = self.ingest_text(&summary, true, "graphapp-runtime")?;
+            out["sealed_evidence_id"] = receipt["evidence_id"].clone();
+        }
+        Ok(out)
     }
 }
 
@@ -371,7 +687,7 @@ fn build_fleet_preset(name: &str) -> Result<FleetSpec, String> {
             );
             vm.ontology = OntologyPreset::Go50 {
                 d25: RingExtensionSource::NvidiaAutoOntology(NvidiaAutoOntologyConfig {
-                        catalog_name: "domain-ops".into(),
+                    catalog_name: "domain-ops".into(),
                     certified_only: true,
                     imported_terms: vec!["DISPATCH".into(), "INCIDENT".into()],
                 }),
@@ -400,6 +716,23 @@ fn build_fleet_preset(name: &str) -> Result<FleetSpec, String> {
     }
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader.take(max_bytes + 1).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() as u64 > max_bytes && *buf.last().unwrap_or(&0) != b'\n' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MCP JSON-RPC line exceeded MAX_MCP_LINE_BYTES",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 fn run_mcp_stdio(data_dir: &Path) -> Result<(), String> {
     let mut node = LocalNode::open(data_dir)?;
     let mut policy = DefaultDenyPolicy::deny_all("mcp-stdio-client", PrincipalKind::DelegatedAgent);
@@ -408,20 +741,26 @@ fn run_mcp_stdio(data_dir: &Path) -> Result<(), String> {
         AllowlistedMcpTool::SearchPartition,
         AllowlistedMcpTool::VerifyReceipt,
         AllowlistedMcpTool::DocsLookup,
+        AllowlistedMcpTool::GraphAnalyze,
     ]);
     policy.validate().map_err(|e| e.to_string())?;
 
     let stdin = io::stdin();
+    let mut locked = stdin.lock();
     let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    while let Some(line) = read_bounded_line(&mut locked, MAX_MCP_LINE_BYTES).map_err(|e| e.to_string())? {
         if line.trim().is_empty() {
             continue;
         }
         let req: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                writeln!(stdout, "{}", json!({"jsonrpc":"2.0","error":{"code":-32700,"message":e.to_string()}})).ok();
+                writeln!(
+                    stdout,
+                    "{}",
+                    json!({"jsonrpc":"2.0","error":{"code":-32700,"message":e.to_string()}})
+                )
+                .ok();
                 continue;
             }
         };
@@ -432,8 +771,9 @@ fn run_mcp_stdio(data_dir: &Path) -> Result<(), String> {
                 "jsonrpc": "2.0", "id": id,
                 "result": { "tools": [
                     {"name": "luci_drop_evidence", "description": "Seal text as DelegatedAgent"},
-                    {"name": "luci_search", "description": "Deterministic FTS search"},
-                    {"name": "luci_verify_receipt", "description": "Audit hash chain & CAS"},
+                    {"name": "luci_search", "description": "Blind-indexed encrypted search"},
+                    {"name": "luci_verify_receipt", "description": "Audit hash chain, CAS, Lowland tail & anchor"},
+                    {"name": "luci_graph_analyze", "description": "Analyze entity graph via GraphApp runtime"},
                     {"name": "docs_lookup", "description": "Machine-recall llms.txt index"}
                 ]}
             }),
@@ -447,20 +787,37 @@ fn run_mcp_stdio(data_dir: &Path) -> Result<(), String> {
                     }
                     "luci_search" if policy.permits_tool(AllowlistedMcpTool::SearchPartition) => {
                         let q = args.get("query").and_then(Value::as_str).unwrap_or("");
-                        node.db.search_fts(q, 10).map(|r| json!({"hits": r})).map_err(|e| e.to_string())
+                        node.db
+                            .search_fts(q, 10)
+                            .map(|r| json!({"hits": r}))
+                            .map_err(|e| e.to_string())
                     }
                     "luci_verify_receipt" if policy.permits_tool(AllowlistedMcpTool::VerifyReceipt) => {
                         Ok(node.verify_all())
                     }
-                    "docs_lookup" if policy.permits_tool(AllowlistedMcpTool::DocsLookup) => {
-                        let llms = fs::read_to_string(node.data_dir.join("docs/machine/llms.txt"))
-                            .unwrap_or_else(|_| "docs not generated".into());
-                        Ok(json!({"llms_txt": llms}))
+                    "luci_graph_analyze" if policy.permits_tool(AllowlistedMcpTool::GraphAnalyze) => {
+                        let seal = args.get("seal").and_then(Value::as_bool).unwrap_or(false);
+                        node.analyze_entity_graph(seal)
                     }
-                    _ => Err(format!("tool `{name}` denied by DefaultDenyPolicy")),
+                    "docs_lookup" if policy.permits_tool(AllowlistedMcpTool::DocsLookup) => {
+                        let topic = args
+                            .get("topic")
+                            .and_then(Value::as_str)
+                            .unwrap_or("llms.txt");
+                        let safe_rel = match topic {
+                            "ingest-and-verify" => "docs/machine/ingest-and-verify.md",
+                            "ontology-modes" => "docs/machine/ontology-modes.md",
+                            "security-policy" => "docs/machine/security-policy.md",
+                            _ => "docs/machine/llms.txt",
+                        };
+                        fs::read_to_string(node.data_dir.join(safe_rel))
+                            .map(|text| json!({"topic": safe_rel, "markdown": text}))
+                            .map_err(|e| e.to_string())
+                    }
+                    other => Err(format!("denied by DefaultDenyPolicy: tool `{other}` not allowlisted")),
                 };
                 match result {
-                    Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
+                    Ok(val) => json!({"jsonrpc":"2.0","id":id,"result":val}),
                     Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":e}}),
                 }
             }
@@ -482,8 +839,6 @@ struct SearchQuery {
     q: String,
 }
 
-/// Reject any request that does not carry `Authorization: Bearer <api token>`.
-/// The presented token is hashed and compared in constant time.
 async fn require_bearer(
     State(n): State<Arc<Mutex<LocalNode>>>,
     req: Request,
@@ -505,28 +860,33 @@ async fn require_bearer(
 
 async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> {
     let node = Arc::new(Mutex::new(LocalNode::open(&data_dir)?));
-    // Data routes require the node's bearer token. HTTP callers are never the
-    // operator: ingestion is signed by the delegated-agent key.
     let protected = Router::new()
         .route(
             "/api/v1/evidence",
-            post(|State(n): State<Arc<Mutex<LocalNode>>>, Json(req): Json<IngestReq>| async move {
-                let mut guard = n.lock().unwrap();
-                match guard.ingest_text(&req.text, true, "http") {
-                    Ok(v) => (StatusCode::OK, Json(v)),
-                    Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
-                }
-            }),
+            post(
+                |State(n): State<Arc<Mutex<LocalNode>>>, Json(req): Json<IngestReq>| async move {
+                    let mut guard = n.lock().unwrap();
+                    match guard.ingest_text(&req.text, true, "http") {
+                        Ok(v) => (StatusCode::OK, Json(v)),
+                        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+                    }
+                },
+            ),
         )
         .route(
             "/api/v1/search",
-            get(|State(n): State<Arc<Mutex<LocalNode>>>, Query(q): Query<SearchQuery>| async move {
-                let guard = n.lock().unwrap();
-                match guard.db.search_fts(&q.q, 20) {
-                    Ok(hits) => (StatusCode::OK, Json(json!({"hits": hits}))),
-                    Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
-                }
-            }),
+            get(
+                |State(n): State<Arc<Mutex<LocalNode>>>, Query(q): Query<SearchQuery>| async move {
+                    let guard = n.lock().unwrap();
+                    match guard.db.search_fts(&q.q, 20) {
+                        Ok(hits) => (StatusCode::OK, Json(json!({"hits": hits}))),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": e.to_string()})),
+                        ),
+                    }
+                },
+            ),
         )
         .route(
             "/api/v1/verify",
@@ -535,9 +895,23 @@ async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> 
                 Json(guard.verify_all())
             }),
         )
+        .route(
+            "/api/v1/graph",
+            get(|State(n): State<Arc<Mutex<LocalNode>>>| async move {
+                let mut guard = n.lock().unwrap();
+                match guard.analyze_entity_graph(false) {
+                    Ok(v) => (StatusCode::OK, Json(v)),
+                    Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+                }
+            }),
+        )
         .route_layer(middleware::from_fn_with_state(node.clone(), require_bearer));
+
     let app = Router::new()
-        .route("/api/v1/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .route(
+            "/api/v1/health",
+            get(|| async { Json(json!({"status":"ok"})) }),
+        )
         .merge(protected)
         .route(
             "/docs",
@@ -556,6 +930,7 @@ async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> 
                     .unwrap_or_else(|_| "# run luci2ota init first\n".into())
             }),
         )
+        .layer(DefaultBodyLimit::max(MAX_INGEST_BYTES + 4096))
         .with_state(node);
 
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -569,7 +944,10 @@ async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> 
 async fn main() {
     let cli = Cli::parse();
     let res: Result<(), String> = match cli.cmd {
-        Command::Init { data_dir, device_id } => LocalNode::init(&data_dir, &device_id).map(|_| {
+        Command::Init {
+            data_dir,
+            device_id,
+        } => LocalNode::init(&data_dir, &device_id).map(|_| {
             println!(
                 "{}",
                 json!({"status": "initialized", "data_dir": data_dir, "device_id": device_id})
@@ -588,6 +966,11 @@ async fn main() {
                 std::process::exit(1);
             }
         }),
+        Command::Graph { data_dir, seal } => LocalNode::open(&data_dir)
+            .and_then(|mut n| n.analyze_entity_graph(seal))
+            .map(|v| println!("{v}")),
+        Command::BabelAudit { seeds } => babel_bridge::run_babel_graphapp_audit(seeds)
+            .map(|v| println!("{v}")),
         Command::Forge { preset, out } => build_fleet_preset(&preset)
             .and_then(|fleet| generate_fleet_bundle(&fleet).map_err(|e| e.to_string()))
             .and_then(|bundle| {

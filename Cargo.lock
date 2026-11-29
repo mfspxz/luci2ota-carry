@@ -714,10 +714,14 @@ name = "luci2ota-bin"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "babel",
+ "blake3",
  "chacha20poly1305",
  "clap",
  "ed25519-dalek",
+ "graphapp",
  "hex",
+ "lowland",
  "luci2ota-core",
  "luci2ota-forge",
  "luci2ota-layer2",
