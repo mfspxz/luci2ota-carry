@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/luci2ota-core",
     "crates/luci2ota-runtime",
+    "crates/luci2ota-forge",
 ]
 
 [workspace.package]

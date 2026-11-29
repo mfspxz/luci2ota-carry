@@ -320,6 +320,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "luci2ota-forge"
+version = "0.1.0"
+dependencies = [
+ "luci2ota-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "luci2ota-runtime"
 version = "0.1.0"
 dependencies = [

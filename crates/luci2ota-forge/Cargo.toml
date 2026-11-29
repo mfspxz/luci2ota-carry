@@ -1,0 +1,16 @@
+[package]
+name = "luci2ota-forge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hardware-aware 4-layer fleet configurator, zero-default LLM jail policy validator, and deployment bundle generator for luci2ota"
+
+[dependencies]
+luci2ota-core = { path = "../luci2ota-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
