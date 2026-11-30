@@ -95,15 +95,31 @@ impl CasStore for EncryptedFsCas {
     fn put(&mut self, bytes: &[u8]) -> Result<ContentDigest, PortError> {
         let digest = ContentDigest::hash_bytes(bytes);
         let path = self.blob_path(&digest);
-        if path.exists() {
-            return Ok(digest);
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() >= 40 {
+                return Ok(digest);
+            }
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| PortError::Storage(e.to_string()))?;
         }
         let blob = seal_aead(&self.key, digest.as_bytes(), bytes)?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, &blob).map_err(|e| PortError::Storage(e.to_string()))?;
+        let mut r_tag = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut r_tag);
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), u64::from_le_bytes(r_tag)));
+        {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp).map_err(|e| PortError::Storage(e.to_string()))?;
+            f.write_all(&blob).map_err(|e| PortError::Storage(e.to_string()))?;
+            f.sync_all().map_err(|e| PortError::Storage(e.to_string()))?;
+        }
         fs::rename(&tmp, &path).map_err(|e| PortError::Storage(e.to_string()))?;
         Ok(digest)
     }
@@ -138,10 +154,34 @@ struct SealedEntityRecord {
 }
 
 /// Crash-safe SQLite WAL EventLog + Zero-Plaintext Blind-Indexed HotIndex.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredAnchor {
+    pub total_boxes: u64,
+    pub heads: BTreeMap<String, (u64, String)>,
+    pub anchor_mac_hex: String,
+}
+
+pub fn compute_anchor_mac(
+    anchor_key: &[u8; 32],
+    total_boxes: u64,
+    heads: &BTreeMap<String, (u64, String)>,
+) -> ContentDigest {
+    let mut canonical = Vec::new();
+    canonical.extend_from_slice(&total_boxes.to_le_bytes());
+    for (dev, (seq, dig)) in heads {
+        canonical.extend_from_slice(&(dev.len() as u32).to_le_bytes());
+        canonical.extend_from_slice(dev.as_bytes());
+        canonical.extend_from_slice(&seq.to_le_bytes());
+        canonical.extend_from_slice(dig.as_bytes());
+    }
+    ContentDigest::keyed_mac(anchor_key, "luci2ota.ledger-anchor.v1", &[&canonical])
+}
+
 pub struct SqliteStore {
     conn: Connection,
     aead_key: [u8; 32],
     blind_key: [u8; 32],
+    anchor_key: [u8; 32],
 }
 
 impl SqliteStore {
@@ -176,15 +216,30 @@ impl SqliteStore {
                  evidence_id TEXT NOT NULL,
                  entity_ct BLOB NOT NULL,
                  PRIMARY KEY (entity_mac, evidence_id)
+             );
+             CREATE TABLE IF NOT EXISTS ledger_anchor (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 total_boxes INTEGER NOT NULL,
+                 heads_json TEXT NOT NULL,
+                 anchor_mac TEXT NOT NULL
              );",
         )
         .map_err(|e| PortError::Storage(e.to_string()))?;
         let aead_key = blake3::derive_key("luci2ota.sqlite-aead.v1", &master_key);
         let blind_key = blake3::derive_key("luci2ota.blind-token.v1", &master_key);
+        let anchor_key = blake3::derive_key("luci2ota.anchor-mac-key.v1", &master_key);
+        let empty_heads: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        let genesis_mac = compute_anchor_mac(&anchor_key, 0, &empty_heads).to_hex();
+        conn.execute(
+            "INSERT OR IGNORE INTO ledger_anchor (id, total_boxes, heads_json, anchor_mac) VALUES (1, 0, '{}', ?1)",
+            params![genesis_mac],
+        )
+        .map_err(|e| PortError::Storage(e.to_string()))?;
         Ok(Self {
             conn,
             aead_key,
             blind_key,
+            anchor_key,
         })
     }
 
@@ -203,9 +258,44 @@ impl SqliteStore {
     }
 
     /// Encrypt document body and index its keyed blind token MACs (zero plaintext stored).
+    pub fn anchor_key(&self) -> &[u8; 32] {
+        &self.anchor_key
+    }
+
+    pub fn read_verified_anchor(&self) -> Result<StoredAnchor, PortError> {
+        let row: Option<(i64, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT total_boxes, heads_json, anchor_mac FROM ledger_anchor WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| PortError::Storage(e.to_string()))?;
+        let (tb, hj, mac_hex) = row.ok_or_else(|| PortError::Storage("missing ledger_anchor row (anchor wiped)".into()))?;
+        if tb < 0 {
+            return Err(PortError::Storage("negative total_boxes in ledger_anchor".into()));
+        }
+        let heads: BTreeMap<String, (u64, String)> =
+            serde_json::from_str(&hj).map_err(|e| PortError::Storage(e.to_string()))?;
+        let claimed = ContentDigest::from_hex(&mac_hex).map_err(|_| PortError::Storage("corrupt anchor_mac".into()))?;
+        let expected = compute_anchor_mac(&self.anchor_key, tb as u64, &heads);
+        if !claimed.ct_eq(&expected) {
+            return Err(PortError::Storage("ledger_anchor MAC verification failed (tampered anchor)".into()));
+        }
+        Ok(StoredAnchor {
+            total_boxes: tb as u64,
+            heads,
+            anchor_mac_hex: mac_hex,
+        })
+    }
+
     pub fn index_fts(&self, evidence_id: &EvidenceId, text: &str) -> Result<(), PortError> {
         let ev_str = evidence_id.to_string();
         let doc_ct = seal_aead(&self.aead_key, ev_str.as_bytes(), text.as_bytes())?;
+        self.conn
+            .execute("DELETE FROM token_index WHERE evidence_id = ?1", params![ev_str])
+            .map_err(|e| PortError::Storage(e.to_string()))?;
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO doc_blobs (evidence_id, doc_ct) VALUES (?1, ?2)",
@@ -252,7 +342,11 @@ impl SqliteStore {
         text: &str,
         entities: &[ExtractedEntity],
     ) -> Result<usize, PortError> {
+        let mut pin = self.read_verified_anchor()?;
         let id = evidence.header.id.clone();
+        let dev_str = id.device_id.as_str().to_string();
+        let seq = id.local_seq;
+        let dig_hex = evidence.box_digest.to_hex();
         self.append(evidence)?;
         self.set_lifecycle(&id, LifecycleState::Unassigned)?;
         self.index_fts(&id, text)?;
@@ -262,11 +356,24 @@ impl SqliteStore {
                 new_entities += 1;
             }
         }
+        pin.total_boxes = pin.total_boxes.saturating_add(1);
+        pin.heads.insert(dev_str, (seq, dig_hex));
+        let new_mac = compute_anchor_mac(&self.anchor_key, pin.total_boxes, &pin.heads).to_hex();
+        let hj = serde_json::to_string(&pin.heads).map_err(|e| PortError::Storage(e.to_string()))?;
+        self.conn
+            .execute(
+                "UPDATE ledger_anchor SET total_boxes = ?1, heads_json = ?2, anchor_mac = ?3 WHERE id = 1",
+                params![pin.total_boxes as i64, hj, new_mac],
+            )
+            .map_err(|e| PortError::Storage(e.to_string()))?;
         Ok(new_entities)
     }
 
     /// Search over the keyed blind token index and decrypt matching snippets in memory.
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String)>, PortError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         if query.len() > MAX_SEARCH_QUERY_BYTES {
             return Err(PortError::Storage("search query exceeds 512-byte limit".into()));
         }
@@ -304,7 +411,10 @@ impl SqliteStore {
         }
 
         let mut out = Vec::new();
-        for ev_id in candidates.into_iter().take(cap) {
+        for ev_id in candidates {
+            if out.len() >= cap {
+                break;
+            }
             let ct: Option<Vec<u8>> = self
                 .conn
                 .query_row(
@@ -317,8 +427,12 @@ impl SqliteStore {
             if let Some(blob) = ct {
                 let pt = open_aead(&self.aead_key, ev_id.as_bytes(), &blob)?;
                 let doc = String::from_utf8(pt).map_err(|e| PortError::Storage(e.to_string()))?;
-                let snippet = render_snippet(&doc, &terms[0]);
-                out.push((ev_id, snippet));
+                // DS-09 post-decryption cryptographic verification: reject unauthenticated token_index row-swaps!
+                let doc_terms = tokenize_terms(&doc);
+                if terms.iter().all(|t| doc_terms.binary_search(t).is_ok()) {
+                    let snippet = render_snippet(&doc, &terms[0]);
+                    out.push((ev_id, snippet));
+                }
             }
         }
         Ok(out)
@@ -405,11 +519,38 @@ impl SqliteStore {
     }
 }
 
+/// UTF-8 case-folding safe snippet extractor (`DS-09`): tracks original byte offsets in `doc`
+/// per character so multi-byte case-folding expansions (`'İ'` -> `"i\u{307}"`) never mis-slice `doc`.
 fn render_snippet(doc: &str, needle: &str) -> String {
-    let lower = doc.to_lowercase();
-    if let Some(pos) = lower.find(needle) {
-        let start = doc.floor_char_boundary(pos.saturating_sub(48));
-        let end = doc.ceil_char_boundary((pos + needle.len() + 48).min(doc.len()));
+    let mut tok_start: Option<usize> = None;
+    let mut cur = String::new();
+    let mut found_span: Option<(usize, usize)> = None;
+    for (byte_idx, ch) in doc.char_indices() {
+        if ch.is_alphanumeric() {
+            if tok_start.is_none() {
+                tok_start = Some(byte_idx);
+            }
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if let Some(st) = tok_start.take() {
+            if cur == needle || cur.contains(needle) {
+                found_span = Some((st, byte_idx));
+                break;
+            }
+            cur.clear();
+        }
+    }
+    if found_span.is_none() {
+        if let Some(st) = tok_start {
+            if cur == needle || cur.contains(needle) {
+                found_span = Some((st, doc.len()));
+            }
+        }
+    }
+    if let Some((st, en)) = found_span {
+        let start = doc.floor_char_boundary(st.saturating_sub(48));
+        let end = doc.ceil_char_boundary((en + 48).min(doc.len()));
         format!("…{}…", &doc[start..end])
     } else {
         doc.chars().take(96).collect()
@@ -640,7 +781,7 @@ mod tests {
 
     #[test]
     fn ingest_atomic_rolls_back_every_row_on_late_failure() {
-        let dir = std::env::temp_dir().join(format!("l2o-atomic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("l2o-atomic-{}-1", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("t.db");
@@ -663,7 +804,7 @@ mod tests {
     /// anywhere in `.db` or `-wal` files on disk, while search & entity lookup succeed.
     #[test]
     fn zero_plaintext_leaks_into_sqlite_or_wal_files() {
-        let dir = std::env::temp_dir().join(format!("l2o-encdb-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("l2o-encdb-{}-2", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("luci2ota.db");
@@ -696,6 +837,38 @@ mod tests {
                 p.display()
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DS-09: UTF-8 case-folding expansion (`'İ'`), `limit == 0`, and `token_index` row-swap tamper defense.
+    #[test]
+    fn ds09_utf8_casefold_snippet_limit_zero_and_token_index_tamper_defense() {
+        let dir = std::env::temp_dir().join(format!("l2o-ds09-{}-3", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("luci2ota.db");
+        let mut store = SqliteStore::open(&db_path, [55u8; 32]).unwrap();
+        let doc = format!("{} targetword", "İ".repeat(80));
+        store.ingest_atomic(sealed(1), &doc, &[]).unwrap();
+
+        assert!(store.search_fts("targetword", 0).unwrap().is_empty());
+        let hits = store.search_fts("targetword", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.contains("targetword"));
+
+        // Tamper `token_index`: insert a forged mapping for "forgedtoken" -> dev:1.
+        let forged_mac = store.token_mac("forgedtoken");
+        Connection::open(&db_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO token_index (token_mac, evidence_id) VALUES (?1, ?2)",
+                params![forged_mac, "dev:1"],
+            )
+            .unwrap();
+        assert!(
+            store.search_fts("forgedtoken", 5).unwrap().is_empty(),
+            "DS-09 post-decryption verification must reject tampered token_index row"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

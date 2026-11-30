@@ -206,6 +206,16 @@ fn end_to_end_graph_seal_and_truncation_torn_tail_key_defenses() {
     assert!(String::from_utf8_lossy(&v_torn.stdout).contains("validate_tail"));
     std::fs::write(dir.join("receipts.jsonl"), &rec_bak).unwrap();
 
+    // Attack 2b (DS-03 forged receipt content with valid JSON & exact line count): rejected by bijection check!
+    let forged_rec = String::from_utf8(rec_bak.clone())
+        .unwrap()
+        .replacen("\"local_seq\":1", "\"local_seq\":99", 1);
+    std::fs::write(dir.join("receipts.jsonl"), forged_rec).unwrap();
+    let v_forged = Command::new(bin()).args(["verify", "--data-dir", ds]).output().unwrap();
+    assert!(!v_forged.status.success(), "DS-03 forged receipt content went undetected!");
+    assert!(String::from_utf8_lossy(&v_forged.stdout).contains("mismatch"));
+    std::fs::write(dir.join("receipts.jsonl"), &rec_bak).unwrap();
+
     // Attack 3 (Corrupt non-hex secret): caught at startup by `lowland::decode_key`!
     let keys_raw = std::fs::read_to_string(dir.join("node.keys.json")).unwrap();
     let mut kv: serde_json::Value = serde_json::from_str(&keys_raw).unwrap();

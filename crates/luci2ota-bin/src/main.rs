@@ -7,7 +7,7 @@ mod babel_bridge;
 mod store;
 
 use axum::{
-    extract::{DefaultBodyLimit, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, Response},
@@ -39,10 +39,11 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use store::{EncryptedFsCas, SqliteStore};
+use store::{compute_anchor_mac, EncryptedFsCas, SqliteStore};
 
 /// Hard resource cap per ingested payload (`ALLOC-UNBOUNDED` defense).
 pub const MAX_INGEST_BYTES: usize = 64 * 1024;
@@ -62,14 +63,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize a local node (0600 keys, E2EE CAS, blind-indexed AEAD SQLite WAL, pinned anchor).
+    /// Initialize a local node (0600 keys, E2EE CAS, blind-indexed AEAD SQLite WAL, atomic ledger anchor).
     Init {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
         #[arg(long, default_value = "operator-local")]
         device_id: String,
     },
-    /// Seal a text message immutably into E2EE CAS + blind-indexed AEAD SQLite + receipt log + pinned anchor.
+    /// Seal a text message immutably into E2EE CAS + blind-indexed AEAD SQLite + receipt log.
     Ingest {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
@@ -81,7 +82,7 @@ enum Command {
         data_dir: PathBuf,
         query: String,
     },
-    /// Audit signatures, hash chains, E2EE CAS, receipt-log tail (`lowland::validate_tail`), and pinned head anchor.
+    /// Audit signatures, hash chains, E2EE CAS, receipt-log bijection (`lowland::validate_tail`), and pinned head anchor.
     Verify {
         #[arg(long, default_value = "./luci2ota-data")]
         data_dir: PathBuf,
@@ -126,19 +127,10 @@ struct NodeKeys {
     operator_seed_hex: String,
     agent_seed_hex: String,
     cas_aead_key_hex: String,
-    #[serde(default)]
     api_token_hex: String,
 }
 
-#[derive(Serialize, Deserialize, Default, Clone)]
-struct PinnedLedgerAnchor {
-    total_boxes: u64,
-    /// `device_id -> (max_seq, head_box_digest_hex)`
-    heads: BTreeMap<String, (u64, String)>,
-    anchor_mac_hex: String,
-}
-
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
 struct ReceiptLine {
     evidence_id: String,
     device_id: String,
@@ -149,8 +141,13 @@ struct ReceiptLine {
 const API_TOKEN_DOMAIN: &[u8] = b"luci2ota.api-token.v1";
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    let _ = fs::remove_file(&tmp);
+    let mut r_tag = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut r_tag);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        u64::from_le_bytes(r_tag)
+    ));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -177,24 +174,11 @@ fn decode_key_32(label: &str, text: &str) -> Result<[u8; 32], String> {
         .map_err(|_| format!("invalid `{label}` key length (expected 32 bytes)"))
 }
 
-fn compute_anchor_mac(anchor_key: &[u8; 32], total_boxes: u64, heads: &BTreeMap<String, (u64, String)>) -> ContentDigest {
-    let mut canonical = Vec::new();
-    canonical.extend_from_slice(&total_boxes.to_le_bytes());
-    for (dev, (seq, dig)) in heads {
-        canonical.extend_from_slice(&(dev.len() as u32).to_le_bytes());
-        canonical.extend_from_slice(dev.as_bytes());
-        canonical.extend_from_slice(&seq.to_le_bytes());
-        canonical.extend_from_slice(dig.as_bytes());
-    }
-    ContentDigest::keyed_mac(anchor_key, "luci2ota.ledger-anchor.v1", &[&canonical])
-}
-
 struct LocalNode {
     data_dir: PathBuf,
     device_id: DeviceId,
     operator_key: SigningKey,
     agent_key: SigningKey,
-    anchor_key: [u8; 32],
     registry: KeyRegistry,
     cas: EncryptedFsCas,
     db: SqliteStore,
@@ -234,16 +218,11 @@ impl LocalNode {
                 fs::write(target, content).map_err(|e| e.to_string())?;
             }
         }
-        let node = Self::open(data_dir)?;
-        let anchor_path = data_dir.join("anchor.pin.json");
-        if !anchor_path.exists() {
-            node.write_anchor(0, &BTreeMap::new())?;
-        }
         let receipt_path = data_dir.join("receipts.jsonl");
         if !receipt_path.exists() {
             write_private_atomic(&receipt_path, b"")?;
         }
-        Ok(node)
+        Self::open(data_dir)
     }
 
     fn open(data_dir: &Path) -> Result<Self, String> {
@@ -253,15 +232,9 @@ impl LocalNode {
                 data_dir.display()
             )
         })?;
-        let mut keys: NodeKeys = serde_json::from_str(&key_raw).map_err(|e| e.to_string())?;
-        if keys.api_token_hex.is_empty() {
-            let mut t = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut t);
-            keys.api_token_hex = hex::encode(t);
-            write_keys_atomic(&data_dir.join("node.keys.json"), &keys)?;
-        }
+        let keys: NodeKeys = serde_json::from_str(&key_raw).map_err(|e| e.to_string())?;
 
-        // Enforce Lowland strict hex key decoding on every secret before installing!
+        // Enforce Lowland strict hex key decoding on every secret before installing (`DS-10` fail-closed)!
         let op_seed = decode_key_32("operator_seed_hex", &keys.operator_seed_hex)?;
         let ag_seed = decode_key_32("agent_seed_hex", &keys.agent_seed_hex)?;
         let cas_key = decode_key_32("cas_aead_key_hex", &keys.cas_aead_key_hex)?;
@@ -269,7 +242,6 @@ impl LocalNode {
 
         let api_token_digest =
             ContentDigest::hash_domain(API_TOKEN_DOMAIN, keys.api_token_hex.as_bytes());
-        let anchor_key = blake3::derive_key("luci2ota.anchor-mac-key.v1", &cas_key);
 
         let operator_key = SigningKey::from_bytes(&op_seed);
         let agent_key = SigningKey::from_bytes(&ag_seed);
@@ -296,7 +268,6 @@ impl LocalNode {
             device_id,
             operator_key,
             agent_key,
-            anchor_key,
             registry,
             cas,
             db,
@@ -305,36 +276,13 @@ impl LocalNode {
         })
     }
 
-    fn read_verified_anchor(&self) -> Result<PinnedLedgerAnchor, String> {
-        let anchor_path = self.data_dir.join("anchor.pin.json");
-        let raw = fs::read_to_string(&anchor_path)
-            .map_err(|_| "missing anchor.pin.json (possible anchor deletion)".to_string())?;
-        let pin: PinnedLedgerAnchor = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        let claimed = ContentDigest::from_hex(&pin.anchor_mac_hex)
-            .map_err(|_| "corrupt anchor_mac_hex".to_string())?;
-        let expected = compute_anchor_mac(&self.anchor_key, pin.total_boxes, &pin.heads);
-        if !claimed.ct_eq(&expected) {
-            return Err("anchor.pin.json MAC verification failed (tampered anchor)".into());
-        }
-        Ok(pin)
-    }
-
-    fn write_anchor(
-        &self,
-        total_boxes: u64,
-        heads: &BTreeMap<String, (u64, String)>,
-    ) -> Result<(), String> {
-        let mac = compute_anchor_mac(&self.anchor_key, total_boxes, heads);
-        let pin = PinnedLedgerAnchor {
-            total_boxes,
-            heads: heads.clone(),
-            anchor_mac_hex: mac.to_hex(),
-        };
-        let bytes = serde_json::to_vec_pretty(&pin).map_err(|e| e.to_string())?;
-        write_private_atomic(&self.data_dir.join("anchor.pin.json"), &bytes)
-    }
-
-    fn ingest_text(&mut self, text: &str, as_agent: bool, channel: &str) -> Result<Value, String> {
+    fn ingest_text(
+        &mut self,
+        text: &str,
+        as_agent: bool,
+        channel: &str,
+        source_ip: &str,
+    ) -> Result<Value, String> {
         let bytes = text.as_bytes();
         if bytes.len() > MAX_INGEST_BYTES {
             return Err(format!(
@@ -342,7 +290,14 @@ impl LocalNode {
                 bytes.len()
             ));
         }
-        let mut pin = self.read_verified_anchor()?;
+        // Fail closed before mutating if existing receipt log lacks trailing newline (`DS-03`).
+        let receipt_path = self.data_dir.join("receipts.jsonl");
+        if let Ok(existing) = fs::read(&receipt_path) {
+            if !existing.is_empty() && !existing.ends_with(b"\n") {
+                return Err("receipts.jsonl has an unterminated tail; run `luci2ota verify` before ingesting".into());
+            }
+        }
+
         let payload_digest = self.cas.put(bytes).map_err(|e| e.to_string())?;
         let (dev_id, principal, signing_key) = if as_agent {
             (
@@ -379,7 +334,7 @@ impl LocalNode {
             media_kind: MediaKind::sniff(bytes, None),
             origin: OriginMeta {
                 speaker_id: SpeakerId::new(if as_agent { "mcp-agent" } else { "operator" }),
-                source_ip: "127.0.0.1".into(),
+                source_ip: source_ip.into(),
                 channel: channel.into(),
             },
             claimed_principal: principal,
@@ -394,12 +349,14 @@ impl LocalNode {
             .verify(&self.registry, Some(bytes))
             .map_err(|e| e.to_string())?;
         let extracted = self.extractor.extract(text);
+
+        // DS-02: envelope, lifecycle, blind index, entities AND MAC-pinned `ledger_anchor`
+        // commit atomically inside ONE `BEGIN IMMEDIATE` SQLite transaction!
         let new_entities = self
             .db
             .ingest_atomic(sealed.clone(), text, &extracted)
             .map_err(|e| e.to_string())?;
 
-        // Append receipt line to receipts.jsonl & update MAC-pinned anchor.pin.json!
         let rec_line = ReceiptLine {
             evidence_id: id.to_string(),
             device_id: dev_id.as_str().to_string(),
@@ -408,18 +365,16 @@ impl LocalNode {
         };
         let mut line_bytes = serde_json::to_vec(&rec_line).map_err(|e| e.to_string())?;
         line_bytes.push(b'\n');
-        let mut rf = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.data_dir.join("receipts.jsonl"))
-            .map_err(|e| e.to_string())?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut rf = opts.open(&receipt_path).map_err(|e| e.to_string())?;
         rf.write_all(&line_bytes).map_err(|e| e.to_string())?;
         rf.sync_all().map_err(|e| e.to_string())?;
-
-        pin.total_boxes += 1;
-        pin.heads
-            .insert(dev_id.as_str().to_string(), (next_seq, sealed.box_digest.to_hex()));
-        self.write_anchor(pin.total_boxes, &pin.heads)?;
 
         Ok(json!({
             "verdict": TernaryVerdict::Proven,
@@ -433,19 +388,19 @@ impl LocalNode {
     }
 
     fn verify_all(&self) -> Value {
-        // 1. Verify MAC-pinned ledger anchor (`LEDGER-TRUNCATION` gate).
-        let pin = match self.read_verified_anchor() {
+        // 1. Read & verify MAC-authenticated SQLite `ledger_anchor` (`LEDGER-TRUNCATION` gate).
+        let pin = match self.db.read_verified_anchor() {
             Ok(p) => p,
             Err(e) => {
                 return json!({
                     "verdict": TernaryVerdict::Disproven,
                     "truncation_detected": true,
-                    "reason": e
+                    "reason": e.to_string()
                 });
             }
         };
 
-        // 2. Enforce `lowland::validate_tail` on `receipts.jsonl` BEFORE trusting receipt lines!
+        // 2. Enforce `lowland::validate_tail` + newline termination + full `ReceiptLine` parse (`DS-03`)!
         let receipt_bytes = match fs::read(self.data_dir.join("receipts.jsonl")) {
             Ok(b) => b,
             Err(e) => {
@@ -458,7 +413,7 @@ impl LocalNode {
         let tail_verdict = validate_tail(&receipt_bytes, &|line| {
             serde_json::from_slice::<ReceiptLine>(line).is_ok()
         });
-        let receipt_lines = match tail_verdict {
+        let receipt_count = match tail_verdict {
             TailVerdict::Clean { lines } => lines,
             TailVerdict::TornTail {
                 valid_lines,
@@ -481,18 +436,47 @@ impl LocalNode {
                 });
             }
         };
-        if receipt_lines as u64 != pin.total_boxes {
+        if !receipt_bytes.is_empty() && !receipt_bytes.ends_with(b"\n") {
+            return json!({
+                "verdict": TernaryVerdict::Disproven,
+                "reason": "unterminated final line in receipts.jsonl"
+            });
+        }
+        if receipt_count as u64 != pin.total_boxes {
             return json!({
                 "verdict": TernaryVerdict::Disproven,
                 "truncation_detected": true,
                 "reason": format!(
-                    "receipts.jsonl count ({receipt_lines}) != pinned anchor ({})",
+                    "receipts.jsonl count ({receipt_count}) != pinned anchor ({})",
                     pin.total_boxes
                 )
             });
         }
 
-        // 3. Verify all SQLite envelopes, E2EE CAS payloads, Ed25519 signatures, and hash chains.
+        let mut receipt_map: BTreeMap<String, ReceiptLine> = BTreeMap::new();
+        let mut receipt_heads: BTreeMap<String, (u64, String)> = BTreeMap::new();
+        for raw_line in receipt_bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let rl: ReceiptLine = match serde_json::from_slice(raw_line) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json!({ "verdict": TernaryVerdict::Disproven, "reason": e.to_string() });
+                }
+            };
+            let entry = receipt_heads
+                .entry(rl.device_id.clone())
+                .or_insert((0, String::new()));
+            if rl.local_seq > entry.0 {
+                *entry = (rl.local_seq, rl.box_digest.clone());
+            }
+            if receipt_map.insert(rl.evidence_id.clone(), rl).is_some() {
+                return json!({
+                    "verdict": TernaryVerdict::Disproven,
+                    "reason": "duplicate evidence_id in receipts.jsonl"
+                });
+            }
+        }
+
+        // 3. Verify all SQLite envelopes, E2EE CAS payloads, Ed25519 signatures, hash chains, AND receipt bijection (`DS-03`).
         let envelopes = match self.db.list_all_envelopes() {
             Ok(v) => v,
             Err(e) => {
@@ -513,7 +497,24 @@ impl LocalNode {
 
         let mut prev_by_dev: BTreeMap<String, (u64, String)> = BTreeMap::new();
         for b in &envelopes {
+            let ev_id_str = b.header.id.to_string();
             let dev = b.header.id.device_id.as_str().to_string();
+            let hex_dig = b.box_digest.to_hex();
+            // Bijection check against `receipts.jsonl` (`DS-03`!):
+            let expected_rl = ReceiptLine {
+                evidence_id: ev_id_str.clone(),
+                device_id: dev.clone(),
+                local_seq: b.header.id.local_seq,
+                box_digest: hex_dig.clone(),
+            };
+            if receipt_map.get(&ev_id_str) != Some(&expected_rl) {
+                return json!({
+                    "verdict": TernaryVerdict::Disproven,
+                    "failed_id": ev_id_str,
+                    "reason": "receipts.jsonl content mismatch against verified envelope"
+                });
+            }
+
             let (exp_seq, exp_prev) = match prev_by_dev.get(&dev) {
                 Some((s, d)) => (
                     s + 1,
@@ -524,7 +525,7 @@ impl LocalNode {
             if b.header.id.local_seq != exp_seq || b.header.prev_box_digest != exp_prev {
                 return json!({
                     "verdict": TernaryVerdict::Disproven,
-                    "failed_id": b.header.id.to_string(),
+                    "failed_id": ev_id_str,
                     "reason": "chain discontinuity"
                 });
             }
@@ -533,7 +534,7 @@ impl LocalNode {
                 Err(e) => {
                     return json!({
                         "verdict": TernaryVerdict::Disproven,
-                        "failed_id": b.header.id.to_string(),
+                        "failed_id": ev_id_str,
                         "reason": e.to_string()
                     });
                 }
@@ -541,23 +542,26 @@ impl LocalNode {
             if let Err(e) = b.verify(&self.registry, Some(&raw)) {
                 return json!({
                     "verdict": TernaryVerdict::Disproven,
-                    "failed_id": b.header.id.to_string(),
+                    "failed_id": ev_id_str,
                     "reason": e.to_string()
                 });
             }
-            prev_by_dev.insert(dev, (b.header.id.local_seq, b.box_digest.to_hex()));
+            prev_by_dev.insert(dev, (b.header.id.local_seq, hex_dig));
         }
 
         if prev_by_dev != pin.heads {
             return json!({
                 "verdict": TernaryVerdict::Disproven,
                 "truncation_detected": true,
-                "reason": "per-device head digest mismatch against anchor.pin.json"
+                "reason": "per-device head digest mismatch against ledger_anchor"
             });
         }
 
-        // 4. Enforce `lowland::validate_claim`: an empty ledger returns `Unknown` (EmptyEvidence),
-        //    never a vacuous `Proven`!
+        // 4. Non-tautological `lowland::validate_claim` (`DS-10`!): compare the receipt-derived
+        //    anchor MAC (`embedded_anchor`) against SQLite's pinned `ledger_anchor` (`pinned_anchor`)!
+        let receipt_anchor_hex =
+            compute_anchor_mac(self.db.anchor_key(), receipt_count as u64, &receipt_heads).to_hex();
+        let embedded_bytes = receipt_anchor_hex.as_bytes();
         let pinned_bytes = pin.anchor_mac_hex.as_bytes();
         let ev_items: Vec<LowlandEvidence<'_>> = envelopes
             .iter()
@@ -569,12 +573,19 @@ impl LocalNode {
         let claim_report = validate_claim(
             &ClaimArtifact {
                 claim: Some("node_ledger_integrity"),
-                embedded_anchor: Some(pinned_bytes),
+                embedded_anchor: Some(embedded_bytes),
                 evidence: &ev_items,
             },
             pinned_bytes,
             &|ev, anchor| !ev.signature.is_empty() && anchor == pinned_bytes,
         );
+        if !claim_report.anchor_matches_pin {
+            return json!({
+                "verdict": TernaryVerdict::Disproven,
+                "reason": "receipt-log anchor diverged from SQLite ledger_anchor",
+                "lowland_reasons": format!("{:?}", claim_report.reasons),
+            });
+        }
         if !claim_report.proven {
             return json!({
                 "verdict": TernaryVerdict::Unknown,
@@ -613,7 +624,7 @@ impl LocalNode {
             .map_err(|e| format!("global rank error: {e:?}"))?;
         let top_seed = global.top_ranked.first().map(|&(u, _)| u).unwrap_or(0);
         let local = rt
-            .query_local_ppr(&[top_seed], 0.15, 1e-4, 50_000, true)
+            .query_local_ppr(&[top_seed], 0.15, 0.05, 50_000, true)
             .map_err(|e| format!("local PPR error: {e:?}"))?;
         let state_words: Vec<u64> = global
             .top_ranked
@@ -650,7 +661,7 @@ impl LocalNode {
 
         if seal_report {
             let summary = serde_json::to_string(&out).map_err(|e| e.to_string())?;
-            let receipt = self.ingest_text(&summary, true, "graphapp-runtime")?;
+            let receipt = self.ingest_text(&summary, true, "graphapp-runtime", "127.0.0.1")?;
             out["sealed_evidence_id"] = receipt["evidence_id"].clone();
         }
         Ok(out)
@@ -783,7 +794,7 @@ fn run_mcp_stdio(data_dir: &Path) -> Result<(), String> {
                 let result = match name {
                     "luci_drop_evidence" if policy.permits_tool(AllowlistedMcpTool::DropEvidence) => {
                         let text = args.get("content").and_then(Value::as_str).unwrap_or("");
-                        node.ingest_text(text, true, "mcp-stdio")
+                        node.ingest_text(text, true, "mcp-stdio", "127.0.0.1")
                     }
                     "luci_search" if policy.permits_tool(AllowlistedMcpTool::SearchPartition) => {
                         let q = args.get("query").and_then(Value::as_str).unwrap_or("");
@@ -829,6 +840,13 @@ fn run_mcp_stdio(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct HttpState {
+    data_dir: PathBuf,
+    api_token_digest: ContentDigest,
+    node: Arc<Mutex<LocalNode>>,
+}
+
 #[derive(Deserialize)]
 struct IngestReq {
     text: String,
@@ -840,11 +858,10 @@ struct SearchQuery {
 }
 
 async fn require_bearer(
-    State(n): State<Arc<Mutex<LocalNode>>>,
+    State(st): State<HttpState>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let expected = n.lock().unwrap().api_token_digest;
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -852,60 +869,100 @@ async fn require_bearer(
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let digest = ContentDigest::hash_domain(API_TOKEN_DOMAIN, presented.as_bytes());
-    if !digest.ct_eq(&expected) {
+    if !digest.ct_eq(&st.api_token_digest) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(req).await)
 }
 
 async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> {
-    let node = Arc::new(Mutex::new(LocalNode::open(&data_dir)?));
+    let opened = LocalNode::open(&data_dir)?;
+    let state = HttpState {
+        data_dir: opened.data_dir.clone(),
+        api_token_digest: opened.api_token_digest,
+        node: Arc::new(Mutex::new(opened)),
+    };
+
     let protected = Router::new()
         .route(
             "/api/v1/evidence",
             post(
-                |State(n): State<Arc<Mutex<LocalNode>>>, Json(req): Json<IngestReq>| async move {
-                    let mut guard = n.lock().unwrap();
-                    match guard.ingest_text(&req.text, true, "http") {
-                        Ok(v) => (StatusCode::OK, Json(v)),
-                        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
-                    }
+                |State(st): State<HttpState>,
+                 ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                 Json(req): Json<IngestReq>| async move {
+                    let ip = peer.ip().to_string();
+                    tokio::task::spawn_blocking(move || {
+                        let mut guard = st.node.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.ingest_text(&req.text, true, "http", &ip) {
+                            Ok(v) => (StatusCode::OK, Json(v)),
+                            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"error": e.to_string()})),
+                        )
+                    })
                 },
             ),
         )
         .route(
             "/api/v1/search",
             get(
-                |State(n): State<Arc<Mutex<LocalNode>>>, Query(q): Query<SearchQuery>| async move {
-                    let guard = n.lock().unwrap();
-                    match guard.db.search_fts(&q.q, 20) {
-                        Ok(hits) => (StatusCode::OK, Json(json!({"hits": hits}))),
-                        Err(e) => (
-                            StatusCode::BAD_REQUEST,
+                |State(st): State<HttpState>, Query(q): Query<SearchQuery>| async move {
+                    tokio::task::spawn_blocking(move || {
+                        let guard = st.node.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.db.search_fts(&q.q, 20) {
+                            Ok(hits) => (StatusCode::OK, Json(json!({"hits": hits}))),
+                            Err(e) => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": e.to_string()})),
+                            ),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
                             Json(json!({"error": e.to_string()})),
-                        ),
-                    }
+                        )
+                    })
                 },
             ),
         )
         .route(
             "/api/v1/verify",
-            get(|State(n): State<Arc<Mutex<LocalNode>>>| async move {
-                let guard = n.lock().unwrap();
-                Json(guard.verify_all())
+            get(|State(st): State<HttpState>| async move {
+                tokio::task::spawn_blocking(move || {
+                    let guard = st.node.lock().unwrap_or_else(|e| e.into_inner());
+                    Json(guard.verify_all())
+                })
+                .await
+                .unwrap_or_else(|e| Json(json!({"verdict":"disproven","error":e.to_string()})))
             }),
         )
         .route(
             "/api/v1/graph",
-            get(|State(n): State<Arc<Mutex<LocalNode>>>| async move {
-                let mut guard = n.lock().unwrap();
-                match guard.analyze_entity_graph(false) {
-                    Ok(v) => (StatusCode::OK, Json(v)),
-                    Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
-                }
+            get(|State(st): State<HttpState>| async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = st.node.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.analyze_entity_graph(false) {
+                        Ok(v) => (StatusCode::OK, Json(v)),
+                        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))),
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": e.to_string()})),
+                    )
+                })
             }),
         )
-        .route_layer(middleware::from_fn_with_state(node.clone(), require_bearer));
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer));
 
     let app = Router::new()
         .route(
@@ -915,29 +972,32 @@ async fn run_http_server(data_dir: PathBuf, bind: String) -> Result<(), String> 
         .merge(protected)
         .route(
             "/docs",
-            get(|State(n): State<Arc<Mutex<LocalNode>>>| async move {
-                let dir = n.lock().unwrap().data_dir.clone();
-                let html = fs::read_to_string(dir.join("docs/human/manual.html"))
+            get(|State(st): State<HttpState>| async move {
+                let html = fs::read_to_string(st.data_dir.join("docs/human/manual.html"))
                     .unwrap_or_else(|_| "<h1>Run luci2ota init first</h1>".into());
                 Html(html)
             }),
         )
         .route(
             "/llms.txt",
-            get(|State(n): State<Arc<Mutex<LocalNode>>>| async move {
-                let dir = n.lock().unwrap().data_dir.clone();
-                fs::read_to_string(dir.join("docs/machine/llms.txt"))
+            get(|State(st): State<HttpState>| async move {
+                fs::read_to_string(st.data_dir.join("docs/machine/llms.txt"))
                     .unwrap_or_else(|_| "# run luci2ota init first\n".into())
             }),
         )
         .layer(DefaultBodyLimit::max(MAX_INGEST_BYTES + 4096))
-        .with_state(node);
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| e.to_string())?;
     println!("luci2ota listening on http://{bind} (REST /api/v1/* · Human /docs · Machine /llms.txt)");
-    axum::serve(listener, app).await.map_err(|e| e.to_string())
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tokio::main]
@@ -954,7 +1014,7 @@ async fn main() {
             );
         }),
         Command::Ingest { data_dir, text } => LocalNode::open(&data_dir)
-            .and_then(|mut n| n.ingest_text(&text, false, "cli"))
+            .and_then(|mut n| n.ingest_text(&text, false, "cli", "127.0.0.1"))
             .map(|v| println!("{v}")),
         Command::Search { data_dir, query } => LocalNode::open(&data_dir)
             .and_then(|n| n.db.search_fts(&query, 20).map_err(|e| e.to_string()))

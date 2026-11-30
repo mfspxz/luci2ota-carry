@@ -1,0 +1,27 @@
+# POLARIS-OMEGA-SPEC — Executable Engineering Specification
+
+**Pinned Workspace Revision:** `f60488ea4a92f6bbd6cc334eaf9c5401babc8ec1`  
+**Immutable Baseline Revision:** `59d2dcb83eb1797dcb1fb60a4bf8d034a872a6ac` (`baseline/polaris-omega-2026-11-29`)
+
+## Normative Requirements & Bidirectional Traceability
+
+| ID | Requirement | Closes Findings | Implementation | Verification & Oracle | Status | Maturity |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `REQ-MATH-01` | Zero-degree delta emission & conservation invariant | `ADV-01, ADV-02` | `crates/graphapp/src/dzig.rs` | `omega_r1_regressions::{dzig_adv01_delete_to_zero_then_insert_matches_full_oracle,dzig_adv02_bsp_order_invariance,dzig_interrupted_frontier_preserved_across_batches}` vs DzigPageRank::recompute_full + GraphBolt C++ | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-MATH-02` | Symmetric weighted & isolated-seed Active-Set PCG + residual bound | `ADV-03, REG-PCG-253X, CGPT-PCG-CLAMP` | `crates/graphapp/src/{csr.rs,anytime.rs}` | `omega_r1_regressions::{active_set_pcg_matches_oracle_on_weighted_graph_with_isolated_seed,truncated_active_set_residual_bounds_true_l1_error}` vs exact_ppr_power_iter | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-MATH-03` | Exact directed sweep conductance | `CGPT-SWEEP-DIRECTED` | `crates/graphapp/src/anytime.rs` | `omega_r1_regressions::sweep_conductance_on_directed_graph_matches_bruteforce` vs Brute-force O(|S|*deg) directed cut | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-MATH-04` | Unified canonical DanglingMode across all PageRank engines | `ADV-04` | `crates/graphapp/src/{csr.rs,kernels.rs,dzig.rs,classes.rs}` | `omega_r1_regressions::dense_pull_dangling_modes_match_oracle_and_parallel_matches_scalar` vs f64 DzigPageRank::recompute_full + babel::subjects::pagerank_full | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-MATH-05` | Induced A×A VeilSolver contraction & sublinear localized certificate | `ADV-10` | `crates/graphapp/src/veil.rs` | `omega_r1_regressions::veil_adv10_cold_solve_is_sublinear_and_certifies_bound` vs exact_ppr_power_iter | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-CORR-06` | Fail-closed validation on NaN coordinates, OOB dirty indices, basis seeds, empty stamps & stale handles | `ADV-06, ADV-07, ADV-08B, ADV-09, ADV-LOWLAND-01, COMMIT-DIRTY-OOB` | `crates/graphapp/src/{anytime.rs,focal.rs,commitment.rs,evidence.rs}, crates/lowland/src/claim.rs` | `omega_r1_regressions::* + lowland::claim::tests` vs Baseline 59d2dcb failure reproduction | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-SEC-01` | Injective length-prefixed BLAKE3 keyed MAC + constant-time verification | `ADV-L3-01` | `crates/luci2ota-core/src/hash.rs, crates/luci2ota-layer3/src/lib.rs` | `luci2ota-layer3 embedded-NUL forgery test` vs Cryptographic domain/length injectivity | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-SEC-02` | Bearer-authenticated REST API, atomic 0600 key creation & principal separation | `SEC-HTTP-UNAUTH, SEC-KEY-PERM-WINDOW` | `crates/luci2ota-bin/src/main.rs` | `crates/luci2ota-bin/tests/http_auth.rs` vs Live TCP HTTP probe + Unix stat mode check | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-SEC-03` | Zero-plaintext blind-indexed + AEAD-encrypted SQLite & atomic ingest | `SEC-FTS-PLAINTEXT, SEC-TX-PARTIAL` | `crates/luci2ota-bin/src/store.rs` | `store::tests::{zero_plaintext_leaks_into_sqlite_or_wal_files,ingest_atomic_rolls_back_every_row_on_late_failure} + http_auth.rs` vs Raw filesystem byte-window scan across entire data_dir | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-SEC-04` | Ledger truncation, torn-tail & resource-exhaustion defenses | `LEDGER-TRUNCATION, ALLOC-UNBOUNDED` | `crates/luci2ota-bin/src/main.rs` | `http_auth::end_to_end_graph_seal_and_truncation_torn_tail_key_defenses` vs Direct SQLite DELETE attack + torn byte append + 70KB payload probe | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-ARCH-01` | Operational integration of standalone zero-dep organelles (GraphApp + Lowland + BABEL + Luci2ota) | `INTEG-DISCONNECTED` | `crates/graphapp/src/runtime.rs, crates/luci2ota-bin/src/{main.rs,babel_bridge.rs}` | `http_auth.rs + reproduce_clean_checkout.sh + dogfood_and_gate.py` vs Standalone bundle clone & test without luci2ota | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+| `REQ-PERF-01` | Persistent barrier worker pool, multi-trial benchmarks & external C++ baselines | `PERF-PARALLEL-DENSE, PERF-BENCH-DENOM` | `crates/graphapp/src/{kernels.rs,bin/spec0005_bench.rs}, polaris-omega/REPRODUCTION/*` | `dogfood_and_gate.py` vs Upstream C++ GraphBolt (7c2792c) & GAPBS (941462c) | `PROVEN` | `INDEPENDENTLY REPRODUCED` |
+
+## Calibrated Runtime Portfolio Thresholds (`AdaptiveGraphRuntime`)
+- `PARALLEL_MIN_EDGES = 500_000`: persistent barrier threads enabled only when `|E| >= 500,000` (`1.74x` speedup at `1M` edges; avoids barrier overhead on small L1/L2-resident graphs).
+- `DZIG_MAX_BATCH_PER_MILLE = 1` & `DZIG_MIN_DELTA_EPS = 1e-8`: `ChangeAwareDeltaPageRank` selected only when `delta_eps >= 1e-8` and `(batch + pending) <= 0.1% |E|`; larger churn or tighter tolerances dispatch to `DensePullPageRank`.
+- `MERKLE_MAX_DIRTY_PERCENT = 1`: incremental BLAKE3 `BlockCommitment` used below `1.0%` dirty words (`7x–448x` faster than linear hash); full linear BLAKE3 used at `>= 1.0%`.
+- **Withdrawn Claims:** `ActiveSet-PCG` speedup over `ACL` (`PERF-ACTIVESET-SLOWER`), `DZiG` exact-tolerance speedup on random expanders (`DZIG-EFF`), and `TurtleAnt` single-host routing (`retired`, `-466` LOC).

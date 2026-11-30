@@ -1014,12 +1014,41 @@ pub fn local_push_ppr_active_set(
         }
     }
 
-    // Write final p[u] = alpha * D_uu * x_u and internal residual r[u] into scratch.
+    // DS-07: unconditionally recompute clean internal + boundary residuals from final `x_s`
+    // (including when `budget.max_steps` truncated mid-CG!) so mass conservation and the L1
+    // error bound hold at every step budget.
+    for &w in &scratch.touched {
+        scratch.p[w as usize] = 0.0;
+        scratch.r[w as usize] = 0.0;
+    }
     for i in 0..active.len() {
         let u = active[i];
         let ui = u as usize;
-        scratch.p[ui] = alpha * d_s[i] * x_s[i];
-        scratch.r[ui] = r_cg.get(i).copied().unwrap_or(0.0);
+        let xu = x_s[i];
+        scratch.p[ui] = alpha * d_s[i] * xu;
+        // Recompute exact internal CG residual r_cg[i] = b_s[i] - (M_SS x_s)[i]
+        let mut mx = d_s[i] * xu;
+        if graph.out_weight_sum(u) == 0.0 {
+            mx -= one_m_a * xu;
+        }
+        let targets = graph.out_targets(u);
+        let weights = graph.out_weights(u);
+        edge_visits += targets.len() as u64;
+        for (&v, &w) in targets.iter().zip(weights.iter()) {
+            let vi = v as usize;
+            if scratch.act_gen[vi] == gen {
+                mx -= one_m_a * (w as f64) * x_s[scratch.act_idx[vi] as usize];
+            } else if xu != 0.0 {
+                if scratch.seen_gen[vi] != gen {
+                    scratch.seen_gen[vi] = gen;
+                    scratch.p[vi] = 0.0;
+                    scratch.r[vi] = 0.0;
+                    scratch.touched.push(v);
+                }
+                scratch.r[vi] += one_m_a * (w as f64) * xu;
+            }
+        }
+        scratch.r[ui] = b_s[i] - mx;
     }
 
     Ok(finalize_ppr_from_scratch(
@@ -1836,7 +1865,7 @@ pub fn exact_shortest_path_avoiding(
     while let Some(u) = q.pop_front() {
         for &v in graph.out_targets(u) {
             if let Some((ba, bb)) = broken {
-                if (u == ba && v == bb) || (u == bb && v == ba) {
+                if (u == ba && v == bb) || (graph.is_symmetric() && u == bb && v == ba) {
                     continue;
                 }
             }

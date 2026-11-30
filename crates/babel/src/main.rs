@@ -25,10 +25,18 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--manifest" => {
+                if i + 1 >= args.len() {
+                    eprintln!("missing value for --manifest");
+                    std::process::exit(2);
+                }
                 manifest = args[i + 1].clone();
                 i += 2;
             }
             "--batch" => {
+                if i + 1 >= args.len() {
+                    eprintln!("missing value for --batch");
+                    std::process::exit(2);
+                }
                 batch = Some(args[i + 1].clone());
                 i += 2;
             }

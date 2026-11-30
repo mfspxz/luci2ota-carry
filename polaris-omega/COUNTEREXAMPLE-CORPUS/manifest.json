@@ -1,0 +1,14 @@
+{
+  "suite_files": [
+    "crates/graphapp/tests/omega_r1_regressions.rs",
+    "crates/luci2ota-bin/tests/http_auth.rs",
+    "crates/luci2ota-bin/src/store.rs",
+    "crates/luci2ota-layer3/src/lib.rs",
+    "crates/lowland/src/claim.rs"
+  ],
+  "baseline_failure_receipts": [
+    "polaris-omega/RAW/baseline-59d2dcb-counterexamples.log",
+    "polaris-omega/RAW/adv01-baseline-repro.log"
+  ],
+  "reproduction_command": "cargo test --workspace --release"
+}

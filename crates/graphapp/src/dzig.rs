@@ -76,6 +76,7 @@ pub struct ChangeAwareDeltaPageRank {
     /// previously withheld below `delta_eps`) so mass is never silently lost.
     pending_frontier: Vec<u32>,
     withheld_nodes: Vec<u32>,
+    withheld_dangling: bool,
 }
 
 impl ChangeAwareDeltaPageRank {
@@ -122,6 +123,7 @@ impl ChangeAwareDeltaPageRank {
             delta_in: vec![0.0; n],
             pending_frontier: Vec::new(),
             withheld_nodes: Vec::new(),
+            withheld_dangling: false,
         };
         let _ = eng.recompute_full(tol, max_iters);
         eng
@@ -129,6 +131,10 @@ impl ChangeAwareDeltaPageRank {
 
     pub fn ranks(&self) -> &[f64] {
         &self.rank
+    }
+
+    pub fn damping(&self) -> f64 {
+        self.damping
     }
 
     pub fn dangling_mode(&self) -> DanglingMode {
@@ -140,7 +146,7 @@ impl ChangeAwareDeltaPageRank {
     }
 
     pub fn pending_count(&self) -> usize {
-        self.pending_frontier.len() + self.withheld_nodes.len()
+        self.pending_frontier.len() + self.withheld_nodes.len() + usize::from(self.withheld_dangling)
     }
 
     /// Full from-scratch PageRank recomputation (independent baseline oracle
@@ -150,6 +156,7 @@ impl ChangeAwareDeltaPageRank {
         let n = self.n;
         self.pending_frontier.clear();
         self.withheld_nodes.clear();
+        self.withheld_dangling = false;
         if n == 0 {
             return DzigBatchStats::default();
         }
@@ -251,63 +258,95 @@ impl ChangeAwareDeltaPageRank {
         for u in prev_withheld {
             self.mark_active(u, gen);
         }
+        let mut dangling_changed = std::mem::replace(&mut self.withheld_dangling, false);
 
-        // Phase 1: apply topology mutations while strictly preserving the
-        // invariant: `accum[v] == sum_{u -> v} last_emitted[u]` AND
-        // `adj[u].is_empty() => last_emitted[u] == 0.0`.
-        let mut dangling_changed = false;
+        // Phase 1 (DS-05 order-invariant topology commit): collect canonical sorted edits,
+        // snapshot pre-batch out-degrees & `last_emitted` on touched sources, mutate `adj`
+        // canonically, then reconcile `accum`, `last_emitted`, and `dangling_mass` purely
+        // from pre-batch vs post-batch state (0.0 dependence on [Insert, Delete] order!).
+        let mut touched_sources: Vec<u32> = Vec::new();
+        let mut inserts: Vec<(u32, u32)> = Vec::new();
+        let mut deletes: Vec<(u32, u32)> = Vec::new();
         for &m in mutations {
             match m {
-                EdgeMutation::Insert(u, v) => {
-                    let (ui, vi) = (u as usize, v as usize);
-                    if ui >= self.n || vi >= self.n {
-                        continue;
-                    }
-                    let was_dangling = self.adj[ui].is_empty();
-                    self.adj[ui].push(v);
-                    if was_dangling {
-                        self.dangling_mass = (self.dangling_mass - self.rank[ui]).max(0.0);
-                        dangling_changed = true;
-                        // Invariant guarantees `last_emitted[ui] == 0.0` here;
-                        // assert & never emit stale mass.
-                        self.last_emitted[ui] = 0.0;
-                    } else {
-                        let old_c = self.last_emitted[ui];
-                        if old_c != 0.0 {
-                            self.accum[vi] += old_c;
-                        }
-                    }
+                EdgeMutation::Insert(u, v) if (u as usize) < self.n && (v as usize) < self.n => {
+                    inserts.push((u, v));
+                    touched_sources.push(u);
                     self.mark_active(u, gen);
                     self.mark_active(v, gen);
                 }
-                EdgeMutation::Delete(u, v) => {
-                    let (ui, vi) = (u as usize, v as usize);
-                    if ui >= self.n || vi >= self.n {
-                        continue;
-                    }
-                    if let Some(pos) = self.adj[ui].iter().position(|&t| t == v) {
-                        self.adj[ui].swap_remove(pos);
-                        let old_c = self.last_emitted[ui];
-                        if old_c != 0.0 {
-                            self.accum[vi] -= old_c;
-                        }
-                        if self.adj[ui].is_empty() {
-                            // CRITICAL FIX (ADV-01): u now has 0 outgoing edges;
-                            // reset last_emitted[ui] = 0.0 immediately so a future
-                            // edge insert can NEVER emit stale historical mass!
-                            self.last_emitted[ui] = 0.0;
-                            self.dangling_mass += self.rank[ui];
-                            dangling_changed = true;
-                        }
-                        self.mark_active(u, gen);
-                        self.mark_active(v, gen);
+                EdgeMutation::Delete(u, v) if (u as usize) < self.n && (v as usize) < self.n => {
+                    deletes.push((u, v));
+                    touched_sources.push(u);
+                    self.mark_active(u, gen);
+                    self.mark_active(v, gen);
+                }
+                _ => {}
+            }
+        }
+        inserts.sort_unstable();
+        deletes.sort_unstable();
+        touched_sources.sort_unstable();
+        touched_sources.dedup();
+
+        // Cancel identical (u, v) insert+delete pairs within the same batch so order cannot matter.
+        let mut ins_clean = Vec::with_capacity(inserts.len());
+        let mut del_clean = Vec::with_capacity(deletes.len());
+        let (mut ii, mut di) = (0usize, 0usize);
+        while ii < inserts.len() && di < deletes.len() {
+            match inserts[ii].cmp(&deletes[di]) {
+                std::cmp::Ordering::Equal => { ii += 1; di += 1; }
+                std::cmp::Ordering::Less => { ins_clean.push(inserts[ii]); ii += 1; }
+                std::cmp::Ordering::Greater => { del_clean.push(deletes[di]); di += 1; }
+            }
+        }
+        ins_clean.extend_from_slice(&inserts[ii..]);
+        del_clean.extend_from_slice(&deletes[di..]);
+
+        // Subtract pre-batch contributions of all touched sources before editing `adj`.
+        let mut pre_dangling: Vec<(u32, bool)> = Vec::with_capacity(touched_sources.len());
+        for &u in &touched_sources {
+            let ui = u as usize;
+            let was_dang = self.adj[ui].is_empty();
+            pre_dangling.push((u, was_dang));
+            let old_c = self.last_emitted[ui];
+            if old_c != 0.0 {
+                for &v in &self.adj[ui] {
+                    self.accum[v as usize] -= old_c;
+                }
+            }
+        }
+        for (u, v) in del_clean {
+            let ui = u as usize;
+            if let Some(pos) = self.adj[ui].iter().position(|&t| t == v) {
+                self.adj[ui].swap_remove(pos);
+            }
+        }
+        for (u, v) in ins_clean {
+            self.adj[u as usize].push(v);
+        }
+        for (u, was_dang) in pre_dangling {
+            let ui = u as usize;
+            self.adj[ui].sort_unstable();
+            let now_dang = self.adj[ui].is_empty();
+            if was_dang && !now_dang {
+                self.dangling_mass = (self.dangling_mass - self.rank[ui]).max(0.0);
+                dangling_changed = true;
+                self.last_emitted[ui] = 0.0;
+            } else if !was_dang && now_dang {
+                self.dangling_mass += self.rank[ui];
+                dangling_changed = true;
+                self.last_emitted[ui] = 0.0;
+            } else if !now_dang {
+                let old_c = self.last_emitted[ui];
+                if old_c != 0.0 {
+                    for &v in &self.adj[ui] {
+                        self.accum[v as usize] += old_c;
                     }
                 }
             }
         }
 
-        // In UniformRedistribute mode, any dangling-mass change affects all
-        // vertices uniformly; mark all vertices active if dangling mass shifted.
         if dangling_changed && self.dangling_mode == DanglingMode::UniformRedistribute {
             for u in 0..self.n as u32 {
                 self.mark_active(u, gen);
@@ -377,10 +416,15 @@ impl ChangeAwareDeltaPageRank {
                 if deg == 0 {
                     let dr = new_rank - self.rank[ui];
                     dang_delta += dr;
-                    if self.dangling_mode == DanglingMode::SelfLoop && dr.abs() > delta_eps {
-                        if self.active_gen[ui] != next_g {
-                            self.active_gen[ui] = next_g;
-                            self.next_frontier.push(u);
+                    if self.dangling_mode == DanglingMode::SelfLoop {
+                        if dr.abs() > delta_eps {
+                            if self.active_gen[ui] != next_g {
+                                self.active_gen[ui] = next_g;
+                                self.next_frontier.push(u);
+                            }
+                        } else if dr != 0.0 && self.withheld_gen[ui] != w_g {
+                            self.withheld_gen[ui] = w_g;
+                            self.withheld_nodes.push(u);
                         }
                     }
                     new_ranks.push((ui, new_rank));
@@ -428,15 +472,17 @@ impl ChangeAwareDeltaPageRank {
                 }
             }
 
-            if self.dangling_mode == DanglingMode::UniformRedistribute
-                && (dang_delta / self.n as f64).abs() > delta_eps
-            {
-                for v in 0..self.n as u32 {
-                    let vi = v as usize;
-                    if self.active_gen[vi] != next_g {
-                        self.active_gen[vi] = next_g;
-                        self.next_frontier.push(v);
+            if self.dangling_mode == DanglingMode::UniformRedistribute {
+                if (dang_delta / self.n as f64).abs() > delta_eps {
+                    for v in 0..self.n as u32 {
+                        let vi = v as usize;
+                        if self.active_gen[vi] != next_g {
+                            self.active_gen[vi] = next_g;
+                            self.next_frontier.push(v);
+                        }
                     }
+                } else if dang_delta != 0.0 {
+                    self.withheld_dangling = true;
                 }
             }
 

@@ -10,9 +10,8 @@
 //!    `1 / 10 / 100 / 1000` edge mutations (exact edges processed + L1 error).
 //! 3. VeilGraph single-region vs multi-region residual-triggered expansion
 //!    with certified L1 error guarantees.
-//! 4. Turtle Ant (`Cephalotes goniodontus`) `RankEdge` vs `Weighted` vs
-//!    `Unweighted` vs Exact Shortest Detour BFS across 100 trials on both a
-//!    Watts-Strogatz canopy mesh and real-world Zachary Karate Club.
+//! 4. VeilSolver Induced A×A Contraction vs Exact Full PPR on 10k-node
+//!    Barabasi-Albert and Watts-Strogatz graphs (`ADV-10` verification).
 
 use graphapp::util::Rng;
 use graphapp::{DanglingMode, DensePullPageRank, 

@@ -1,0 +1,5 @@
+label,commit,prod_loc,test_loc,rs_files,workspace_ext_deps,pub_fn_count
+baseline-59d2dcb,59d2dcb83eb1,19379,5592,75,14,384
+round-1-partial,016e14f0f9dc,19862,5918,77,14,391
+round-2-integrated,b28f8452c114,20722,6308,77,14,404
+current-head,f60488ea4a92,21153,6449,77,14,408

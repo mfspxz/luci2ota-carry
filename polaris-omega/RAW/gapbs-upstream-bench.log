@@ -1,0 +1,32 @@
+Generate Time:       0.01473
+Build Time:          0.12683
+Graph has 131072 nodes and 1310607 undirected edges for degree: 9
+Trial Time:          0.07820
+Trial Time:          0.08224
+Trial Time:          0.07973
+Trial Time:          0.07566
+Trial Time:          0.06964
+Trial Time:          0.07291
+Trial Time:          0.07916
+Average Time:        0.07679
+
+---
+Generate Time:       0.11585
+Build Time:          0.12105
+Graph has 131071 nodes and 1199963 undirected edges for degree: 9
+Trial Time:          0.00289
+Trial Time:          0.00203
+Trial Time:          0.00254
+Trial Time:          0.00187
+Trial Time:          0.00240
+Trial Time:          0.00224
+Trial Time:          0.00216
+Trial Time:          0.00253
+Trial Time:          0.00253
+Trial Time:          0.00184
+Trial Time:          0.00225
+Trial Time:          0.00247
+Trial Time:          0.00229
+Trial Time:          0.00220
+Trial Time:          0.00185
+Average Time:        0.00227

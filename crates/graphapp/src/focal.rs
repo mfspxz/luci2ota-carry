@@ -270,6 +270,8 @@ pub struct FocalSubgraph {
     pub sig_vec: [f32; SKETCH_DIM],
     /// Exact edges scanned during cold extraction (explicit work accounting).
     pub edges_scanned: u64,
+    /// Whether full induced edges and boundary seams were materialized for this lane.
+    pub has_induced_edges: bool,
     /// Whether extraction hit `max_nodes` cap before exhausting `max_hops`.
     pub truncated: bool,
     pub salience: f32,
@@ -435,6 +437,7 @@ impl FocalSubgraph {
             seam_target_bits,
             sig_vec: sig_raw,
             edges_scanned,
+            has_induced_edges: true,
             truncated,
             salience: 1.0,
             created_tick: tick,
@@ -538,6 +541,7 @@ impl FocalSubgraph {
             seam_target_bits: SparseBitset::default(),
             sig_vec: sig_raw,
             edges_scanned,
+            has_induced_edges: false,
             truncated,
             salience: 1.0,
             created_tick: tick,
@@ -1112,7 +1116,7 @@ impl FocalLens {
             self.config.seam_weight_bonus,
             &mut self.scratch,
         );
-        self.install_lane(graph, sub, true)
+        self.install_lane(graph, sub)
     }
 
     /// **Lightweight cold bounded view (target: 5–20 µs for 128 nodes).**
@@ -1140,10 +1144,10 @@ impl FocalLens {
             self.tick,
             &mut self.scratch,
         );
-        self.install_lane(graph, sub, false)
+        self.install_lane(graph, sub)
     }
 
-    fn install_lane(&mut self, graph: &WeightedCsr, sub: FocalSubgraph, full_sketch: bool) -> u64 {
+    fn install_lane(&mut self, graph: &WeightedCsr, sub: FocalSubgraph) -> u64 {
         let lane_id = sub.lane_id;
         let slot = if self.warm_lanes.len() >= self.config.max_warm_lanes {
             let cold_idx = self.find_coldest_slot();
@@ -1165,7 +1169,7 @@ impl FocalLens {
                     self.seed_to_slot[v as usize] = i as u16;
                 }
             }
-            let sketch = if full_sketch {
+            let sketch = if evicted.has_induced_edges {
                 QuotientSketch::from_subgraph(graph, &evicted, self.tick)
             } else {
                 QuotientSketch {
@@ -1264,7 +1268,20 @@ impl FocalLens {
                         self.seed_to_slot[v as usize] = u16::MAX;
                     }
                 }
-                let sketch = QuotientSketch::from_subgraph(graph, &lane, self.tick);
+                let sketch = if lane.has_induced_edges {
+                    QuotientSketch::from_subgraph(graph, &lane, self.tick)
+                } else {
+                    QuotientSketch {
+                        source_lane_id: lane.lane_id,
+                        archived_tick: self.tick,
+                        seeds: lane.seeds,
+                        sig_vec: lane.sig_vec,
+                        supernodes: Vec::new(),
+                        superedges: Vec::new(),
+                        motif_signature: [lane.nodes.len() as u32, 0, 0, 0],
+                        digest: [0u8; 32],
+                    }
+                };
                 self.push_sketch(sketch);
             } else {
                 keep.push(lane);

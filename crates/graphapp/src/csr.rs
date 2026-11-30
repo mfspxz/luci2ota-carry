@@ -318,7 +318,7 @@ impl WeightedCsr {
             let deg = if u < hubs {
                 (avg_deg * 8).min(n - 1)
             } else if u % 5 == 0 {
-                // Deliberate low/zero-degree tail nodes
+                // Deliberate degree-1 tail nodes
                 1
             } else {
                 avg_deg

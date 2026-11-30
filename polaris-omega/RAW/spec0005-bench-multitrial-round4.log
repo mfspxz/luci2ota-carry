@@ -1,0 +1,46 @@
+=== SPEC-0005 Controlled Performance Benchmark (x86_64 AVX2+FMA) ===
+
+--- [1] FocalLens (100k-node, 1.2M-edge SBM, cap=128) ---
+  setup: build_sbm=199.1 ms (20.4 MB, 1200000 directed edges) | preallocate_scratch=0.44 ms
+  warm switch (handle):        p50=     0 ns  p95=     0 ns  p99=     0 ns  cycles=186
+  warm switch (seed lookup):   p50=     0 ns  p95=     0 ns  p99=     0 ns  cycles=196
+  cold 128-node view (light):  p50=  8.57 us  p95= 10.94 us  p99= 42.93 us  cycles=24902
+  cold 128-node view (full):   p50=131.66 us  p95=188.55 us  p99=210.68 us  cycles=319120
+  compare 8 contexts (bitset): p50=  0.00 us  p95=  3.96 us  p99=  5.83 us  cycles=9724
+  compare 8 contexts (mat):    p50= 55.27 us  p95= 82.13 us  p99= 99.62 us
+  64 summaries (SIMD AVX2):    p50=  1.62 us  p95=  1.83 us  p99=  2.93 us  cycles=4266
+  64 summaries (scalar):       p50=  2.32 us  p95=  2.34 us  p99=  3.08 us  cycles=5699
+
+--- [2] Local PageRank: ACL (gen-scratch) vs Active-Set PCG (arXiv:2609.12076 arm) ---
+  alpha=0.15 eps=1e-4 | ACL: p50=   0.0 us p99=4810.6 us edges=7053    mass=1.000000 F1=0.995 | ActiveSet-PCG: p50=  171.5 us edges=39293   mass=1.000002 F1=1.000
+  alpha=0.05 eps=1e-4 | ACL: p50= 298.0 us p99=2551.6 us edges=15671   mass=1.000000 F1=1.000 | ActiveSet-PCG: p50=  619.3 us edges=88288   mass=1.000001 F1=1.000
+  alpha=0.01 eps=2e-4 | ACL: p50= 319.8 us p99=2505.2 us edges=17822   mass=1.000000 F1=1.000 | ActiveSet-PCG: p50=  648.6 us edges=97704   mass=1.000000 F1=1.000
+
+--- [3] Dense-Pull CSR PageRank (Numerical Kernel, Target >= 100M edges/s) ---
+  1k-uniform     N=1000    E=10000    trials=11 build=   2.4ms | scalar(p50=589.3M p95=561.4M/s) | simd-2w(p50=522.3M p95=471.9M/s) | max_diff=0.0e0 ram=0.2MB
+  10k-uniform    N=10000   E=100000   trials=11 build=   7.7ms | scalar(p50=466.6M p95=367.3M/s) | simd-2w(p50=418.9M p95=323.8M/s) | max_diff=0.0e0 ram=1.7MB
+  100k-uniform   N=100000  E=1000000  trials=11 build=  93.5ms | scalar(p50=432.9M p95=411.2M/s) | simd-2w(p50=575.4M p95=465.9M/s) | max_diff=5.5e-12 ram=17.4MB
+  100k-skew-hub  N=100000  E=891800   trials=11 build=  85.4ms | scalar(p50=365.7M p95=346.6M/s) | simd-2w(p50=486.3M p95=433.5M/s) | max_diff=2.9e-10 ram=15.7MB
+  1M-uniform     N=1000000 E=10000000 trials=5  build=4476.5ms | scalar(p50=164.6M p95=141.9M/s) | simd-2w(p50=198.8M p95=176.9M/s) | max_diff=6.8e-13 ram=173.6MB
+
+--- [4] Adaptive Frontier BFS (Push vs Pull vs Direction-Switching, 100k-node skewed) ---
+  15-trial p50(p95): push=8.66(17.19)ms [889221 chk] | pull=21.16(29.54)ms [2119955 chk] | adaptive=8.64(12.46)ms [290014 chk, push=6 pull=2]
+
+--- [5] Block Commitment Crossover (N=100,000 states, block_size=64: SHA-256 vs BLAKE3) ---
+  full-state linear hash (25-trial p50/p95): SHA-256=5230.1/13316.1 us | BLAKE3=1992.5/6341.1 us (2.62x faster)
+  dirty=1      ( 0.00%): SHA256 p50=   12.4us p95=   15.3us (   1 blk) | BLAKE3 p50=    4.4us p95=    4.6us (  12 h) | vs full-B3=452.52x
+  dirty=10     ( 0.01%): SHA256 p50=  101.1us p95=  135.9us (  10 blk) | BLAKE3 p50=   35.7us p95=   44.4us (  92 h) | vs full-B3=55.87x
+  dirty=100    ( 0.10%): SHA256 p50=  786.6us p95=  826.3us ( 100 blk) | BLAKE3 p50=  273.7us p95=  315.8us ( 598 h) | vs full-B3=7.28x
+  dirty=1000   ( 1.00%): SHA256 p50= 5409.9us p95=13315.4us (1000 blk) | BLAKE3 p50= 1883.3us p95= 6022.3us (2567 h) | vs full-B3=1.06x
+  dirty=10000  (10.00%): SHA256 p50=15538.2us p95=25014.8us (1563 blk) | BLAKE3 p50= 2806.7us p95= 7938.9us (3131 h) | vs full-B3=0.71x
+  dirty=50000  (50.00%): SHA256 p50= 7846.1us p95=19667.1us (1563 blk) | BLAKE3 p50= 2964.4us p95=10997.0us (3131 h) | vs full-B3=0.67x
+
+--- [6] Adaptive Feature Encoder (RFC §4): Exact vs Float32 vs Int8 vs 1-bit Binary ---
+  dim=32  | encode= 1324 ns/doc | recall@10: f32=0.90 (128B)  int8=0.90 (32B)  1-bit=0.90 (4B)
+  dim=64  | encode= 2638 ns/doc | recall@10: f32=0.90 (256B)  int8=0.90 (64B)  1-bit=0.90 (8B)
+  dim=128 | encode= 5063 ns/doc | recall@10: f32=0.90 (512B)  int8=0.90 (128B)  1-bit=0.90 (16B)
+  dim=256 | encode=10089 ns/doc | recall@10: f32=0.90 (1024B)  int8=0.90 (256B)  1-bit=0.90 (32B)
+
+--- [7] Resumable Sessions & Generation-Stamped ALT A* ---
+  TspSession (N=400): init_steps=79800 (greedy=9894.9) -> +50k refine=9621.0 -> converged=8356.9 (total_work=763217)
+  ALT A* (10k nodes, gen-scratch, exact w=1.0): p50=614.8 us  p95=6545.4 us  p99=8165.1 us

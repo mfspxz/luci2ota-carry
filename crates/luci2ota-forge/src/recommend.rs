@@ -434,11 +434,10 @@ fn emit_linux_spine(node: &NodeDeploymentSpec, files: &mut BTreeMap<String, Stri
         format!("{prefix}/luci2ota.service"),
         format!(
             "[Unit]\nDescription=luci2ota System-Zero Node ({name})\nAfter=network-online.target\n\n\
-             [Service]\nExecStart=/usr/local/bin/luci2ota serve --data-dir /var/lib/luci2ota --working-set-mb {ws}\n\
+             [Service]\nExecStart=/usr/local/bin/luci2ota serve --data-dir /var/lib/luci2ota --bind 127.0.0.1:8787\n\
              Restart=on-failure\nNoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n\
              MemoryMax={mem}M\n\n[Install]\nWantedBy=multi-user.target\n",
             name = node.hardware.name,
-            ws = node.working_set_mb,
             mem = node.estimated_ram_mb.saturating_add(64)
         ),
     );
@@ -466,21 +465,6 @@ fn emit_cloudflare_spine(fleet_name: &str, files: &mut BTreeMap<String, String>)
 }}
 "#
         ),
-    );
-    files.insert(
-        "spines/cloudflare/src/lib.rs".into(),
-        r#"//! Cloudflare Workers Paid ($5/mo) System-Zero Spine.
-//! Compiles `luci2ota-core` + `luci2ota-layer3` directly to `wasm32-unknown-unknown`
-//! via `workers-rs` (`cargo install worker-build && npx wrangler deploy`).
-
-// Worker entrypoint binds:
-// - USER_INTAKE_DO (SQLite-backed Durable Object): EventLog + HotIndex + Dial + ReadyQueue
-// - COLD_CAS_R2 (R2 bucket): immutable BLAKE3 blobs (shared with Linux/Android via S3 API)
-// - SLOW_LANE_QUEUE (Cloudflare Queues): async chunking, Workers AI embeddings, Whisper STT
-// - VECTOR_INDEX (Vectorize): semantic prefetch index
-// Control surfaces: /ws (Operator Chat), /mcp (Allowlisted MCP HTTP), /api/v1/* (REST + Sync)
-"#
-        .into(),
     );
     files.insert(
         "spines/cloudflare/deploy.sh".into(),

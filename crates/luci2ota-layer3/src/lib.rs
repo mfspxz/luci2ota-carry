@@ -87,28 +87,27 @@ impl DefaultDenyPolicy {
                 reason: "Cold CAS is strictly immutable".into(),
             });
         }
+        if self.allow_raw_credentials {
+            return Err(PolicyError::ForbiddenPrivilege {
+                subject: self.subject.clone(),
+                reason: "Principals must use scoped CapabilityLease tokens, never raw credentials".into(),
+            });
+        }
+        if self.allow_raw_shell {
+            return Err(PolicyError::ForbiddenPrivilege {
+                subject: self.subject.clone(),
+                reason: "Direct shell access is denied; expose allowlisted MCP tools or fuel-metered WASMI plugins".into(),
+            });
+        }
         if matches!(
             self.principal,
             PrincipalKind::DelegatedAgent | PrincipalKind::UntrustedOrigin
-        ) {
-            if self.allow_operator_key_access {
-                return Err(PolicyError::ForbiddenPrivilege {
-                    subject: self.subject.clone(),
-                    reason: "Delegated agents cannot hold Operator signing keys".into(),
-                });
-            }
-            if self.allow_raw_credentials {
-                return Err(PolicyError::ForbiddenPrivilege {
-                    subject: self.subject.clone(),
-                    reason: "Delegated agents must use scoped CapabilityLease tokens, never raw credentials".into(),
-                });
-            }
-            if self.allow_raw_shell {
-                return Err(PolicyError::ForbiddenPrivilege {
-                    subject: self.subject.clone(),
-                    reason: "Direct shell access is denied; expose allowlisted MCP tools or fuel-metered WASMI plugins".into(),
-                });
-            }
+        ) && self.allow_operator_key_access
+        {
+            return Err(PolicyError::ForbiddenPrivilege {
+                subject: self.subject.clone(),
+                reason: "Delegated agents cannot hold Operator signing keys".into(),
+            });
         }
         Ok(())
     }
@@ -182,7 +181,7 @@ impl CapabilityLeaseBroker {
         required_scope: &str,
         now_ms: u64,
     ) -> Result<(), PolicyError> {
-        if self.revoked.contains(&lease.lease_id) || now_ms > lease.expires_at_ms {
+        if lease.subject.trim().is_empty() || lease.scope.trim().is_empty() || self.revoked.contains(&lease.lease_id) || now_ms >= lease.expires_at_ms {
             return Err(PolicyError::InvalidLease(lease.lease_id.clone()));
         }
         let expected = self.compute_mac(
@@ -236,11 +235,19 @@ impl MutationGate {
     /// Approve a mutation ONLY when every independent verification & red-team receipt
     /// is `TernaryVerdict::Proven` (and at least one receipt exists).
     pub fn evaluate(target: &str, receipts: &[VerificationReceipt]) -> Result<TernaryVerdict, PolicyError> {
-        if receipts.is_empty() {
+        if target.trim().is_empty() || receipts.is_empty() {
             return Err(PolicyError::MutationDenied {
                 target: target.into(),
                 verdict: TernaryVerdict::Unknown,
             });
+        }
+        for r in receipts {
+            if r.target != target || r.evidence_ids.is_empty() {
+                return Err(PolicyError::MutationDenied {
+                    target: target.into(),
+                    verdict: TernaryVerdict::Unknown,
+                });
+            }
         }
         let combined = receipts
             .iter()
@@ -356,6 +363,15 @@ mod tests {
             detail: "skipped".into(),
         };
         assert_eq!(MutationGate::evaluate("pr-1", std::slice::from_ref(&proven)).unwrap(), TernaryVerdict::Proven);
+        // DS-06: cross-target receipt and empty-evidence receipt must fail closed.
+        let wrong_target = VerificationReceipt { target: "pr-other".into(), ..proven.clone() };
+        assert!(MutationGate::evaluate("pr-1", &[wrong_target]).is_err());
+        let empty_ev = VerificationReceipt { evidence_ids: vec![], ..proven.clone() };
+        assert!(MutationGate::evaluate("pr-1", &[empty_ev]).is_err());
+        // DS-06: even Operator policy forbids allow_raw_shell and allow_raw_credentials.
+        let mut op_shell = DefaultDenyPolicy::deny_all("op", PrincipalKind::Operator);
+        op_shell.allow_raw_shell = true;
+        assert!(op_shell.validate().is_err());
         assert!(matches!(
             MutationGate::evaluate("pr-1", &[proven, unknown]),
             Err(PolicyError::MutationDenied {

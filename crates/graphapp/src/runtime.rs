@@ -265,25 +265,27 @@ impl AdaptiveGraphRuntime {
         let n = self.csr.num_nodes();
         let mut next_rev = self.csr.revision();
         if !mutations.is_empty() {
+            let mut staged = self.edges.clone();
             for &m in mutations {
                 match m {
                     EdgeMutation::Insert(u, v) if u < n && v < n => {
-                        if self.edges.len() >= self.policy.max_edges {
+                        if staged.len() >= self.policy.max_edges {
                             return Err(RuntimeError::EdgeBudgetExceeded {
-                                got: self.edges.len() + 1,
+                                got: staged.len() + 1,
                                 max: self.policy.max_edges,
                             });
                         }
-                        self.edges.push((u, v));
+                        staged.push((u, v));
                     }
                     EdgeMutation::Delete(u, v) => {
-                        if let Some(pos) = self.edges.iter().position(|&e| e == (u, v)) {
-                            self.edges.swap_remove(pos);
+                        if let Some(pos) = staged.iter().position(|&e| e == (u, v)) {
+                            staged.swap_remove(pos);
                         }
                     }
                     _ => {}
                 }
             }
+            self.edges = staged;
             next_rev += 1;
             let weighted: Vec<(u32, u32, f32)> =
                 self.edges.iter().map(|&(u, v)| (u, v, 1.0f32)).collect();
@@ -299,7 +301,9 @@ impl AdaptiveGraphRuntime {
         }
 
         let e_count = self.edges.len().max(1);
-        let use_dzig = self.dzig_synced_rev + 1 >= next_rev
+        let same_damping = (damping - self.dzig.damping()).abs() == 0.0;
+        let use_dzig = same_damping
+            && self.dzig_synced_rev + 1 >= next_rev
             && delta_eps >= DZIG_MIN_DELTA_EPS
             && (mutations.len() + self.dzig.pending_count()) * 1_000
                 <= e_count * DZIG_MAX_BATCH_PER_MILLE;
@@ -318,14 +322,14 @@ impl AdaptiveGraphRuntime {
             let ticks = (max_iters as u64).clamp(1, 100);
             let ep = dp.run_parallel_simd(&self.csr, ticks, self.policy.workers);
             // Keep DZiG topology synchronized if future small batches arrive:
-            if self.dzig_synced_rev != next_rev {
+            if self.dzig_synced_rev != next_rev || !same_damping {
                 self.dzig = ChangeAwareDeltaPageRank::new_with_mode(
                     n as usize,
                     &self.edges,
                     damping,
                     self.policy.dangling_mode,
-                    1e-8,
-                    50,
+                    1e-10,
+                    max_iters.max(100),
                 );
                 self.dzig_synced_rev = next_rev;
             }
@@ -407,7 +411,7 @@ impl AdaptiveGraphRuntime {
                     alpha,
                     &regions,
                     None,
-                    epsilon.max(0.05),
+                    epsilon,
                     32,
                     10,
                 );
@@ -454,7 +458,7 @@ impl AdaptiveGraphRuntime {
                 } else {
                     None
                 };
-                let ok = !res.truncated;
+                let ok = !res.truncated && cert.is_none_or(|c| c.guaranteed_l1_bound <= epsilon);
                 (
                     LocalSolverUsed::AclLocalPush,
                     ranked_nodes,

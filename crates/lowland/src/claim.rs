@@ -146,12 +146,14 @@ pub fn validate_claim(
         reasons.push(ClaimReason::EmptyEvidence);
     }
 
-    // Signature aggregate, under the pinned anchor only.
-    let mut signatures_valid = true;
-    for (i, ev) in artifact.evidence.iter().enumerate() {
-        if !verify_signature(ev, pinned_anchor) {
-            signatures_valid = false;
-            reasons.push(ClaimReason::EvidenceSignatureInvalid { index: i });
+    // Signature aggregate, under the pinned anchor only (never invoke verifier on an empty pin).
+    let mut signatures_valid = !pinned_anchor.is_empty();
+    if signatures_valid {
+        for (i, ev) in artifact.evidence.iter().enumerate() {
+            if !verify_signature(ev, pinned_anchor) {
+                signatures_valid = false;
+                reasons.push(ClaimReason::EvidenceSignatureInvalid { index: i });
+            }
         }
     }
 

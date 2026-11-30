@@ -31,8 +31,14 @@ def run(cmd, cwd=ROOT):
     return subprocess.check_output(cmd, cwd=cwd, text=True, stderr=subprocess.STDOUT)
 
 
-def enforce_perf_gate():
-    bench_log = (OMEGA / "RAW/spec0005-bench-multitrial-round3.log").read_text()
+def enforce_perf_gate(live_bench: bool = True):
+    if live_bench:
+        bench_bin = ROOT / "target/release/spec0005-bench"
+        if not bench_bin.exists():
+            run(["cargo", "build", "--release", "-p", "graphapp", "--bin", "spec0005-bench"])
+        bench_log = run([str(bench_bin)])
+    else:
+        bench_log = (OMEGA / "RAW/spec0005-bench-multitrial-round3.log").read_text()
     gb_json = json.loads((OMEGA / "RAW/graphbolt-head-to-head.json").read_text())
 
     gates = []
@@ -67,12 +73,11 @@ def enforce_perf_gate():
     failed = [g for g in gates if not g[3]]
     if failed:
         raise RuntimeError(f"PERFORMANCE REGRESSION GATE FAILED: {failed}")
-    return [{"gate": g[0], "measured": g[1], "threshold": g[2], "passed": g[3]} for g in gates]
+    return [{"gate": g[0], "measured": g[1], "threshold": g[2], "passed": g[3]} for g in gates], bench_log
 
 
-def run_dogfood():
-    if not BIN.exists():
-        run(["cargo", "build", "--release", "-p", "luci2ota-bin"])
+def run_dogfood(write_receipt: bool = False):
+    run(["cargo", "build", "--release", "-p", "luci2ota-bin", "-p", "graphapp", "--bin", "luci2ota", "--bin", "spec0005-bench"])
 
     work = Path(tempfile.mkdtemp(prefix="polaris-dogfood-"))
     try:
@@ -119,11 +124,13 @@ def run_dogfood():
                 raw = f.read_bytes()
                 assert canary.encode() not in raw, f"plaintext canary leaked in {f}"
 
+        run(["git", "fsck", "--no-progress"])
         head = run(["git", "rev-parse", "HEAD"]).strip()
-        gates = enforce_perf_gate()
+        gates, bench_log = enforce_perf_gate(live_bench=True)
         receipt = {
             "status": "PROVEN",
             "git_head": head,
+            "git_fsck": "PASS",
             "dogfood_ingested_and_verified_boxes": ingested,
             "dogfood_entity_graph_nodes": g_rep["nodes"],
             "dogfood_entity_graph_edges": g_rep["edges"],
@@ -132,12 +139,13 @@ def run_dogfood():
             "zero_plaintext_disk_scan": "PASS",
             "perf_regression_gates": gates,
         }
-        out_p = OMEGA / "RAW/dogfood-and-perf-gate-receipt.json"
-        out_p.write_text(json.dumps(receipt, indent=2) + "\n")
+        if write_receipt:
+            (OMEGA / "RAW/spec0005-bench-multitrial-round4.log").write_text(bench_log)
+            (OMEGA / "RAW/dogfood-and-perf-gate-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps(receipt, indent=2))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    run_dogfood()
+    run_dogfood(write_receipt="--write-receipt" in sys.argv)

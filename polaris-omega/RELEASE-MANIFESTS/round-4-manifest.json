@@ -1,0 +1,27 @@
+{
+  "round": "round-4",
+  "tag": "round-4/polaris-omega-2026-11-29",
+  "immutable_baselines": {
+    "luci2ota": "59d2dcb83eb1797dcb1fb60a4bf8d034a872a6ac",
+    "graphapp": "bcea1264d1dbe0632049a58983d53960dcda145a",
+    "lowland": "0e2d82dafb3de6418d8b74053988c7939ccab48c",
+    "babel": "e5e3bd2ac78463c6141dfebcfc545dd98c072748"
+  },
+  "standalone_organelle_commits": {
+    "graphapp": "ced14a991e2b593fd6767fd349b55294deb2a4ee",
+    "lowland": "27466b434570f3e7df5c7ae0a55831c0112f0c0e",
+    "babel": "b7db0bfa0e34bc4364e2a7a4b248a258a7607883"
+  },
+  "verification_summary": {
+    "workspace_tests": "163/163 passed (RUSTFLAGS=-D warnings)",
+    "standalone_graphapp_tests": "94/94 passed (--release, zero-dep std-only)",
+    "standalone_lowland_tests": "32/32 passed (--release, zero-dep std-only)",
+    "standalone_babel_tests": "7/7 passed (--release, zero-dep std-only)",
+    "dogfood_boxes_verified": 38,
+    "babel_metamorphic_checks": 882,
+    "babel_mutant_kill_rate": 1.0,
+    "zero_plaintext_disk_scan": "PASS",
+    "live_perf_regression_gates": "9/9 PASS",
+    "deslop_findings_closed": "DS-01..DS-16 (16/16)"
+  }
+}

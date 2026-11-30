@@ -185,6 +185,9 @@ impl CompiledOntology {
                 if !cfg.certified_only {
                     return Err(OntologyError::UncertifiedImportRejected);
                 }
+                if cfg.catalog_name.trim().is_empty() {
+                    return Err(OntologyError::InvalidTermSyntax);
+                }
                 let terms = validate_term_list(&cfg.imported_terms)?;
                 if terms.is_empty() {
                     return Err(OntologyError::EmptyOntology);
@@ -230,7 +233,12 @@ impl CompiledOntology {
     }
 
     pub fn total_terms(&self) -> usize {
-        self.global_terms.len() + self.d25_terms.len() + self.c25_terms.len()
+        self.global_terms
+            .union(&self.d25_terms)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .union(&self.c25_terms)
+            .count()
     }
 }
 
@@ -241,15 +249,26 @@ fn extract_ring(
 ) -> Result<BTreeSet<String>, OntologyError> {
     let raw = match src {
         RingExtensionSource::None => return Ok(BTreeSet::new()),
-        RingExtensionSource::Static { terms, .. } => terms,
+        RingExtensionSource::Static { ring_name, terms } => {
+            if ring_name.trim().is_empty() {
+                return Err(OntologyError::InvalidTermSyntax);
+            }
+            terms
+        }
         RingExtensionSource::NvidiaAutoOntology(cfg) => {
             if !cfg.certified_only {
                 return Err(OntologyError::UncertifiedImportRejected);
+            }
+            if cfg.catalog_name.trim().is_empty() {
+                return Err(OntologyError::InvalidTermSyntax);
             }
             &cfg.imported_terms
         }
     };
     let set = validate_term_list(raw)?;
+    if set.is_empty() {
+        return Err(OntologyError::EmptyOntology);
+    }
     if set.len() > max_terms {
         return Err(OntologyError::RingBudgetExceeded {
             ring,

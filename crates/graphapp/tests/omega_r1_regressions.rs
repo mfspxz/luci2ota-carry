@@ -109,9 +109,8 @@ fn stale_lane_handle_is_rejected_after_eviction() {
     lens.open_cold_view(&g, &[33], Some(1), Some(64));
     lens.open_cold_view(&g, &[16], Some(1), Some(64));
     lens.open_cold_view(&g, &[24], Some(1), Some(64));
-    if lens.handle_of(a).is_none() {
-        assert_eq!(lens.switch_warm(handle_a), None, "stale handle aliased a new lane");
-    }
+    assert!(lens.handle_of(a).is_none(), "lane a must have been evicted");
+    assert_eq!(lens.switch_warm(handle_a), None, "stale handle aliased a new lane");
     // After a revision bump every pre-bump handle is stale.
     let h = lens.active_handle().unwrap();
     lens.invalidate_for_revision(g.revision() + 1);
@@ -373,3 +372,94 @@ fn adaptive_runtime_and_engine_merkle_integration() {
     let full = BlockCommitment::build_full(&folds, 64, HashAlg::Blake3);
     assert_eq!(e_seq.state_merkle_root(), full.root());
 }
+
+/// DS-01: DensePullPageRank must panic safely on mismatched graph revision / node count
+/// rather than executing an out-of-bounds AVX2 gather.
+#[test]
+#[should_panic(expected = "mismatch")]
+fn ds01_dense_pull_rejects_mismatched_graph_revision() {
+    let g1 = WeightedCsr::from_weighted_edges_rev(4, 1, &[(0, 1, 1.0)], vec![0; 4], vec![1.0; 4]);
+    let g2 = WeightedCsr::from_weighted_edges_rev(4, 2, &[(0, 2, 1.0)], vec![0; 4], vec![1.0; 4]);
+    let mut dp = DensePullPageRank::new(&g1, 0.85);
+    let _ = dp.run_parallel_simd(&g2, 5, 2);
+}
+
+/// DS-04: AdaptiveGraphRuntime must not mutate `self.edges` on `EdgeBudgetExceeded`,
+/// and must rebuild `DzigPageRank` when `damping` changes.
+#[test]
+fn ds04_runtime_stages_mutations_atomically_and_rebuilds_on_damping_change() {
+    let pol = ResourcePolicy { max_edges: 3, ..ResourcePolicy::default() };
+    let mut rt = AdaptiveGraphRuntime::new(4, &[(0, 1), (1, 2)], 0.85, pol).unwrap();
+    let err = rt.apply_mutations_and_rank(
+        &[EdgeMutation::Insert(2, 3), EdgeMutation::Insert(3, 0)],
+        0.85,
+        1e-7,
+        50,
+        4,
+    );
+    assert!(matches!(err, Err(RuntimeError::EdgeBudgetExceeded { .. })));
+    assert_eq!(rt.graph().num_edges(), 2, "failed batch partially mutated runtime");
+
+    let r_old = rt.apply_mutations_and_rank(&[], 0.50, 1e-7, 80, 4).unwrap();
+    assert_eq!(r_old.solver, GlobalSolverUsed::DensePullCsr);
+    let r_new = rt.apply_mutations_and_rank(&[], 0.50, 1e-11, 80, 4).unwrap();
+    assert!((r_old.top_ranked[0].1 - r_new.top_ranked[0].1).abs() < 1e-4);
+}
+
+/// DS-05: DzigPageRank [Insert, Delete] == [Delete, Insert] bit-identically at high delta_eps,
+/// and UniformRedistribute resume(0.0) converges to exact oracle after withheld dangling delta.
+#[test]
+fn ds05_dzig_mixed_insert_delete_order_invariant_and_uniform_resume() {
+    let base = vec![(0u32, 1u32), (1, 2), (2, 3), (3, 0)];
+    let mut a = DzigPageRank::new_with_mode(4, &base, 0.85, DanglingMode::UniformRedistribute, 1e-13, 300);
+    let mut b = a.clone();
+    let _ = a.apply_batch(&[EdgeMutation::Insert(0, 2), EdgeMutation::Delete(0, 1)], 0.30, 50);
+    let _ = b.apply_batch(&[EdgeMutation::Delete(0, 1), EdgeMutation::Insert(0, 2)], 0.30, 50);
+    assert_eq!(a.ranks(), b.ranks(), "DS-05 [Insert,Delete] != [Delete,Insert]");
+
+    let _ = a.resume(0.0, 400);
+    let mut oracle = a.clone();
+    let _ = oracle.recompute_full(1e-13, 400);
+    assert!(l1(a.ranks(), oracle.ranks()) < 1e-10, "DS-05 UniformRedistribute resume diverged");
+}
+
+/// DS-07: Mid-CG budget truncation in local_push_ppr_active_set must still conserve probability
+/// mass and satisfy `||x* - p||_1 <= residual_mass`.
+#[test]
+fn ds07_active_set_mid_cg_truncation_preserves_mass_and_bound() {
+    let g = WeightedCsr::synth_sbm(8, 20, 6, 1, 777);
+    let n = g.num_nodes() as usize;
+    let mut sc = PprScratch::with_capacity(n);
+    let r = local_push_ppr_active_set(&g, &[0], 0.05, 1e-5, Budget::steps(14), &mut sc).unwrap();
+    let exact = exact_ppr_power_iter(&g, &[0], 0.05, 1e-14, 100_000);
+    let err = l1(&dense(&r.value, n), &exact);
+    assert!(r.value.probability_mass + r.value.residual_mass >= 1.0 - 1e-9);
+    assert!(err <= r.value.residual_mass + 1e-9, "DS-07 mid-CG L1 {err} > res {}", r.value.residual_mass);
+}
+
+/// DS-08: VeilSolver with nonzero exterior `prev_state` must pull exterior in_sources into A
+/// rather than letting `b_in` diverge above 1.0.
+#[test]
+fn ds08_veil_nonzero_prev_state_converges_without_divergence() {
+    let g = WeightedCsr::from_weighted_edges(2, &[(1, 0, 1.0)], vec![0; 2], vec![1.0; 2]);
+    let prev = [0.0f64, 1.0f64];
+    let rep = VeilSolver::solve_certified(&g, &[0], 0.15, &[&[0]], Some(&prev), 1e-6, 1, 4);
+    assert!(rep.certified, "DS-08 VeilSolver failed to certify nonzero prev_state");
+    assert!((rep.approx_ppr[0] - 1.0).abs() < 1e-5 && rep.approx_ppr[1].abs() < 1e-5);
+}
+
+/// DS-11: Evicting a light lane (no induced edges) after opening a full lane must archive a
+/// light sketch without scanning induced edges.
+#[test]
+fn ds11_focal_light_lane_eviction_preserves_light_sketch() {
+    let g = WeightedCsr::karate_club();
+    let mut lens = FocalLens::new(FocalLensConfig { max_warm_lanes: 2, ..FocalLensConfig::default() });
+    let light_id = lens.open_cold_view_light(&g, &[0], Some(1), Some(16));
+    let _full_id = lens.open_cold_view(&g, &[33], Some(1), Some(16));
+    let h_full = lens.active_handle().unwrap();
+    lens.switch_warm(h_full).unwrap();
+    let _third = lens.open_cold_view(&g, &[16], Some(1), Some(16));
+    let sk = lens.archived_sketches().iter().find(|s| s.source_lane_id == light_id).unwrap();
+    assert!(sk.superedges.is_empty(), "DS-11 light lane unexpectedly produced superedges");
+}
+

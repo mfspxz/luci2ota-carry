@@ -270,6 +270,24 @@ impl VeilSolver {
                 let vi = item.0 as usize;
                 item.1 = (b_acc[vi] + seed_vec[vi] - x[vi]).abs().max(b_acc[vi]);
             }
+            if !zero_exterior {
+                for &u in &active {
+                    for &w_node in graph.in_sources(u) {
+                        let wi = w_node as usize;
+                        if !in_active[wi] && b_gen[wi] != cur_gen && x[wi].abs() > 0.0 {
+                            b_gen[wi] = cur_gen;
+                            boundary_res.push((w_node, x[wi].abs()));
+                        }
+                    }
+                }
+                if boundary_res.is_empty() {
+                    for wi in 0..n {
+                        if !in_active[wi] && (x[wi].abs() > 0.0 || seed_vec[wi] > 0.0) {
+                            boundary_res.push((wi as u32, x[wi].abs() + seed_vec[wi]));
+                        }
+                    }
+                }
+            }
             boundary_res.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
             let mut added = 0usize;

@@ -36,6 +36,7 @@ pub const PARALLEL_MIN_EDGES: u64 = 500_000;
 #[derive(Clone, Debug)]
 pub struct DensePullPageRank {
     n: usize,
+    graph_revision: u64,
     damping: f32,
     dangling_mode: DanglingMode,
     inv_out_deg: Vec<f32>,
@@ -50,6 +51,7 @@ impl DensePullPageRank {
     /// use [`DanglingMode::Leaky`] unless changed with [`Self::with_dangling_mode`].
     pub fn new(graph: &WeightedCsr, damping: f32) -> Self {
         let n = graph.num_nodes() as usize;
+        assert!(n <= i32::MAX as usize, "DensePullPageRank requires n <= i32::MAX for AVX2 gather");
         let init_rank = if n == 0 { 0.0 } else { 1.0 / n as f32 };
         let mut inv_out_deg = vec![0.0f32; n];
         for (u, slot) in inv_out_deg.iter_mut().enumerate() {
@@ -60,6 +62,7 @@ impl DensePullPageRank {
         }
         DensePullPageRank {
             n,
+            graph_revision: graph.revision(),
             damping,
             dangling_mode: DanglingMode::Leaky,
             inv_out_deg,
@@ -87,6 +90,8 @@ impl DensePullPageRank {
     /// Run `ticks` iterations using sequential scalar dense-pull.
     /// Returns total edge traversals (`ticks * E`).
     pub fn run_scalar(&mut self, graph: &WeightedCsr, ticks: u64) -> u64 {
+        assert_eq!(graph.num_nodes() as usize, self.n, "DensePullPageRank node count mismatch");
+        assert_eq!(graph.revision(), self.graph_revision, "DensePullPageRank graph revision mismatch");
         let e = graph.num_edges() as u64;
         for _ in 0..ticks {
             self.step_inner(graph, false);
@@ -99,6 +104,8 @@ impl DensePullPageRank {
     /// synchronized with two barriers per tick, so spawn cost is amortized over all ticks.
     /// Returns total edge traversals (`ticks * E`).
     pub fn run_parallel_simd(&mut self, graph: &WeightedCsr, ticks: u64, workers: usize) -> u64 {
+        assert_eq!(graph.num_nodes() as usize, self.n, "DensePullPageRank node count mismatch");
+        assert_eq!(graph.revision(), self.graph_revision, "DensePullPageRank graph revision mismatch");
         let e = graph.num_edges() as u64;
         let n = self.n;
         if workers <= 1 || n < 1024 || e < PARALLEL_MIN_EDGES || ticks == 0 {

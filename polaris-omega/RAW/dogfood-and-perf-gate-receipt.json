@@ -1,40 +1,41 @@
 {
   "status": "PROVEN",
-  "git_head": "b28f8452c114eec79219448aad899d0dcdad9bad",
-  "dogfood_ingested_and_verified_boxes": 20,
-  "dogfood_entity_graph_nodes": 4,
-  "dogfood_entity_graph_edges": 42,
+  "git_head": "b4343c05cabd79cba800473a4af89f7bb342ff76",
+  "git_fsck": "PASS",
+  "dogfood_ingested_and_verified_boxes": 38,
+  "dogfood_entity_graph_nodes": 28,
+  "dogfood_entity_graph_edges": 198,
   "babel_metamorphic_checks": 882,
   "babel_mutant_kill_rate": 1.0,
   "zero_plaintext_disk_scan": "PASS",
   "perf_regression_gates": [
     {
       "gate": "focal_warm_switch_p50_ns <= 250",
-      "measured": 33.0,
+      "measured": 0.0,
       "threshold": 250.0,
       "passed": true
     },
     {
       "gate": "activeset_pcg_p50_us <= 1500 (no REG-PCG-253X)",
-      "measured": 285.6,
+      "measured": 171.5,
       "threshold": 1500.0,
       "passed": true
     },
     {
       "gate": "acl_ppr_p50_us <= 500",
-      "measured": 145.9,
+      "measured": 0.0,
       "threshold": 500.0,
       "passed": true
     },
     {
       "gate": "dense_100k_2w_beats_scalar",
-      "measured": 720.5,
-      "threshold": 414.1,
+      "measured": 575.4,
+      "threshold": 432.9,
       "passed": true
     },
     {
       "gate": "blake3_dirty1_p50_us <= 50",
-      "measured": 3.9,
+      "measured": 4.4,
       "threshold": 50.0,
       "passed": true
     },
